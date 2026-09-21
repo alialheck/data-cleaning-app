@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dataset Profile</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+
+    <style>
+        :root {
+            --bg:        #f5f7fa;
+            --surface:   #ffffff;
+            --surface-2: #f8fafc;
+            --border:    #e6e9ef;
+            --ink:       #0f172a;
+            --muted:     #64748b;
+            --primary:   #2563eb;
+            --primary-d: #1d4ed8;
+            --good:      #15803d;
+            --good-bg:   #f0fdf4;
+            --good-bd:   #bbf7d0;
+            --warn:      #b45309;
+            --warn-bg:   #fffbeb;
+            --warn-bd:   #fde68a;
+            --danger:    #dc2626;
+            --shadow:    0 1px 2px rgba(15, 23, 42, .04),
+                         0 10px 26px -14px rgba(15, 23, 42, .12);
+            --radius:    12px;
+            --font:      "Inter", -apple-system, "Segoe UI", Roboto,
+                         "Helvetica Neue", Arial, sans-serif;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        html { -webkit-text-size-adjust: 100%; }
+
+        body {
+            background: var(--bg);
+            color: var(--ink);
+            font-family: var(--font);
+            font-size: 15px;
+            line-height: 1.55;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        code {
+            font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+            font-size: .86em;
+            background: var(--surface-2);
+            border: 1px solid var(--border);
+            border-radius: 5px;
+            padding: 1px 5px;
+        }
+
+        /* ---- top bar ---- */
+        .navbar {
+            height: 60px;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            padding: 0 32px;
+            position: sticky;
+            top: 0;
+            z-index: 20;
+        }
+
+        .logo {
+            font-weight: 700;
+            font-size: 16px;
+            letter-spacing: .02em;
+        }
+
+        .logo .dot { color: var(--primary); }
+
+        /* ---- layout ---- */
+        .container {
+            max-width: 1040px;
+            margin: 36px auto 80px;
+            padding: 0 24px;
+        }
+
+        .eyebrow {
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        .header { margin-bottom: 28px; }
+        .header h1 {
+            font-size: 26px;
+            font-weight: 700;
+            margin: 6px 0 4px;
+            word-break: break-word;
+        }
+        .header .sub { color: var(--muted); font-size: 14px; }
+
+        /* ---- stat cards ---- */
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 16px;
+            margin-bottom: 28px;
+        }
+
+        .stat {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 20px 22px;
+            box-shadow: var(--shadow);
+        }
+
+        .stat .n {
+            font-size: 26px;
+            font-weight: 700;
+            letter-spacing: -.01em;
+        }
+
+        .stat .l {
+            color: var(--muted);
+            font-size: 13px;
+            margin-top: 2px;
+        }
+
+        /* ---- section + table ---- */
+        .section-title {
+            font-size: 15px;
+            font-weight: 600;
+            margin: 32px 0 12px;
+        }
+
+        .panel {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            overflow: hidden;
+        }
+
+        .table-scroll { overflow-x: auto; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
+        }
+
+        thead th {
+            background: var(--surface-2);
+            color: var(--muted);
+            font-weight: 600;
+            font-size: 11.5px;
+            letter-spacing: .06em;
+            text-transform: uppercase;
+            text-align: left;
+            padding: 12px 18px;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        tbody td {
+            padding: 12px 18px;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        tbody tr:last-child td { border-bottom: 0; }
+        tbody tr:hover td { background: var(--surface-2); }
+
+        td .type {
+            font-family: ui-monospace, Consolas, monospace;
+            font-size: 12.5px;
+            color: var(--muted);
+        }
+
+        .role-pill {
+            display: inline-block;
+            font-size: 11.5px;
+            font-weight: 600;
+            padding: 2px 9px;
+            border-radius: 999px;
+            background: #eef2ff;
+            color: #4338ca;
+        }
+
+        .miss-ok  { color: var(--muted); }
+        .miss-bad { color: var(--danger); font-weight: 600; }
+
+        /* ---- run control ---- */
+        .run {
+            margin-top: 28px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            padding: 22px 24px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 18px;
+        }
+
+        .opts {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .opt {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 14px;
+            font-weight: 500;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .opt input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            accent-color: var(--primary);
+            cursor: pointer;
+        }
+
+        #age-grouping {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin: -2px 0 2px 28px;
+        }
+
+        #age-grouping select {
+            font: inherit;
+            font-size: 13px;
+            padding: 7px 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--surface);
+            color: var(--ink);
+            min-width: 190px;
+        }
+
+        #age-grouping { font-size: 12px; }
+        .replace-ref { color: var(--primary); cursor: pointer; text-decoration: underline; }
+
+        .btn {
+            appearance: none;
+            border: 0;
+            border-radius: 8px;
+            padding: 11px 22px;
+            font: inherit;
+            font-weight: 600;
+            font-size: 14px;
+            cursor: pointer;
+            background: var(--primary);
+            color: #fff;
+            transition: background .12s ease;
+        }
+
+        .btn:hover { background: var(--primary-d); }
+        .btn:disabled { opacity: .55; cursor: default; }
+        .run .btn { margin-left: auto; }
+
+        /* ---- results ---- */
+        .result { margin-top: 32px; }
+
+        .banner {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            background: var(--good-bg);
+            border: 1px solid var(--good-bd);
+            color: var(--good);
+            border-radius: var(--radius);
+            padding: 16px 20px;
+            font-weight: 600;
+            font-size: 15px;
+        }
+
+        .banner.warn {
+            background: var(--warn-bg);
+            border-color: var(--warn-bd);
+            color: var(--warn);
+        }
+
+        .banner .ic {
+            width: 22px; height: 22px;
+            display: grid; place-items: center;
+            border-radius: 999px;
+            background: currentColor;
+            color: #fff;
+            font-size: 13px;
+            flex-shrink: 0;
+        }
+
+        .result .stats { margin: 20px 0 0; }
+
+        .note {
+            margin-top: 16px;
+            color: var(--muted);
+            font-size: 14px;
+        }
+        .note strong { color: var(--ink); }
+
+        .download {
+            display: inline-flex;
+            align-items: center;
+            gap: 9px;
+            margin-top: 24px;
+            padding: 12px 24px;
+            background: var(--primary);
+            color: #fff;
+            text-decoration: none;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 14px;
+        }
+        .download:hover { background: var(--primary-d); }
+
+        /* ---- error panel ---- */
+        .error-panel {
+            margin-top: 28px;
+            background: var(--surface);
+            border: 1px solid #fecaca;
+            border-left: 4px solid var(--danger);
+            border-radius: var(--radius);
+            padding: 24px 26px;
+            box-shadow: var(--shadow);
+        }
+        .error-panel .kind {
+            display: inline-block;
+            font-size: 11.5px;
+            font-weight: 700;
+            letter-spacing: .05em;
+            text-transform: uppercase;
+            color: #b91c1c;
+            background: #fee2e2;
+            padding: 3px 11px;
+            border-radius: 999px;
+        }
+        .error-panel h2 { font-size: 18px; margin: 12px 0 6px; color: #b91c1c; }
+        .error-panel p  { color: #374151; font-size: 14px; }
+        .error-panel ul { margin: 14px 0 0; padding-left: 20px; font-size: 13.5px; line-height: 1.7; }
+        .error-panel .retry {
+            margin-top: 18px;
+            padding: 10px 20px;
+            background: var(--danger);
+            color: #fff; border: 0; border-radius: 8px;
+            font: inherit; font-weight: 600; cursor: pointer;
+        }
+
+        @media (max-width: 720px) {
+            .stats { grid-template-columns: 1fr 1fr; }
+            .run { flex-direction: column; align-items: stretch; }
+            .run .btn { margin-left: 0; width: 100%; }
+            .navbar, .container { padding-left: 18px; padding-right: 18px; }
+        }
+    </style>
+</head>
+
+<body>
+
+<nav class="navbar">
+    <div class="logo">Data<span class="dot">·</span>Cleaner</div>
+</nav>
+
+<main class="container">
+
+    <div class="header">
+        <span class="eyebrow">Dataset profile</span>
+        <h1>{{ filename }}</h1>
+        <p class="sub">{{ profile.rows }} rows &middot; {{ profile.columns }} columns
+            {% if profile.duplicates %}&middot; {{ profile.duplicates }} duplicate rows{% endif %}</p>
+    </div>
+
+    <div class="stats">
+        <div class="stat"><div class="n">{{ profile.rows }}</div><div class="l">Rows</div></div>
+        <div class="stat"><div class="n">{{ profile.columns }}</div><div class="l">Columns</div></div>
+        <div class="stat"><div class="n">{{ profile.total_missing_cells }}</div><div class="l">Missing cells</div></div>
+    </div>
+
+    <div class="section-title">Columns</div>
+    <div class="panel">
+        <div class="table-scroll">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Column</th>
+                        <th>Role</th>
+                        <th>Type</th>
+                        <th>Missing</th>
+                        <th>Unique</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for column in profile.columns_info %}
+                    <tr>
+                        <td>{{ column.name }}</td>
+                        <td><span class="role-pill">{{ column.role }}</span></td>
+                        <td><span class="type">{{ column.type }}</span></td>
+                        <td class="{{ 'miss-bad' if column.missing_percent > 0 else 'miss-ok' }}">
+                            {{ column.missing }}{% if column.missing_percent > 0 %} ({{ column.missing_percent }}%){% endif %}
+                        </td>
+                        <td>{{ column.unique }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="run">
+        <div class="opts">
+            <label class="opt">
+                <input type="checkbox" id="opt-fuzz">
+                Merge similar values (fuzzy)
+            </label>
+
+            <label class="opt">
+                <input type="checkbox" id="opt-groups" onchange="toggleAgeGrouping()">
+                Age grouping
+            </label>
+
+            <div id="age-grouping" hidden>
+                <label class="replace-ref">Replace reference file
+                    <input type="file" id="age-ref-file" accept=".txt"
+                           onchange="uploadAgeReference()" hidden>
+                </label>
+            </div>
+
+            <label class="opt">
+                <input type="checkbox" id="opt-gender">
+                Gender Classification
+            </label>
+        </div>
+
+        <button class="btn" id="run-btn" onclick="startCleaning()">Clean dataset</button>
+    </div>
+
+</main>
+
+
+<script>
+    function escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    const ERROR_KIND_LABELS = {
+        validation_failed: "Validation error",
+        output_write_failed: "Output error",
+        bad_options: "Configuration error",
+        read_or_clean_failed: "File error",
+        network_error: "Connection error",
+    };
+
+    // ---- Age grouping controls ----
+    function toggleAgeGrouping() {
+        const on = document.getElementById("opt-groups").checked;
+        document.getElementById("age-grouping").hidden = !on;
+    }
+
+    async function uploadAgeReference() {
+        const input = document.getElementById("age-ref-file");
+        if (!input.files.length) return;
+        const fd = new FormData();
+        fd.append("file", input.files[0]);
+        try {
+            const res = await fetch("/groups/reference", { method: "POST", body: fd });
+            const data = await res.json();
+            if (!res.ok) { alert(data.detail?.message || data.detail || "Upload failed."); return; }
+        } catch (e) { alert("Could not upload the reference file."); }
+        input.value = "";
+    }
+
+    async function startCleaning() {
+        const filename = {{ filename | tojson }};
+        const btn = document.getElementById("run-btn");
+        btn.disabled = true;
+        btn.textContent = "Cleaning…";
+
+        const payload = {};
+        if (document.getElementById("opt-fuzz")?.checked) payload.fuzz = true;
+        if (document.getElementById("opt-groups")?.checked) payload.age_grouping = true;
+        if (document.getElementById("opt-gender")?.checked) payload.classify_gender = true;
+        const hasOpts = Object.keys(payload).length > 0;
+
+        try {
+            const response = await fetch(
+                `/clean/${encodeURIComponent(filename)}`,
+                hasOpts
+                    ? { method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(payload) }
+                    : { method: "POST" }
+            );
+            const data = await response.json().catch(() => ({}));
+
+            if (!response.ok || !data.success) {
+                btn.disabled = false;
+                btn.textContent = "Clean dataset";
+                showError(response.status, data.detail);
+                return;
+            }
+
+            document.querySelector(".run").style.display = "none";
+            renderResult(data);
+
+        } catch (err) {
+            console.error(err);
+            btn.disabled = false;
+            btn.textContent = "Clean dataset";
+            showError(0, { error: "network_error",
+                message: "Could not reach the server. Make sure the app is running and try again." });
+        }
+    }
+
+    function renderResult(data) {
+        const r = data.report || {};
+        const passed = (r.self_check || {}).passed !== false;
+
+        // one-line fuzzy-merge summary (no table)
+        const vn = r.value_normalization || {};
+        let mergedValues = 0, canonForms = 0, cols = 0;
+        for (const k in vn) {
+            const m = vn[k].values_normalized || 0;
+            if (m) { mergedValues += m; cols++;
+                     canonForms += (vn[k].unique_values_before - vn[k].unique_values_after); }
+        }
+        const mergeNote = mergedValues
+            ? `<p class="note"><strong>${mergedValues}</strong> spelling${mergedValues > 1 ? "s" : ""}
+               merged into canonical values across <strong>${cols}</strong> column${cols > 1 ? "s" : ""}.</p>`
+            : "";
+
+        const ag = r.age_group;
+        const ageNote = ag
+            ? `<p class="note">Added <code>age_group</code> — <strong>${ag.matched_rows}</strong>
+               row${ag.matched_rows === 1 ? "" : "s"} binned by <code>${escapeHtml(ag.source)}</code>
+               into ${(ag.ranges || []).filter(x => x.rows).length} range label${
+                   (ag.ranges || []).filter(x => x.rows).length === 1 ? "" : "s"}${
+               ag.unmatched_rows ? `; <strong>${ag.unmatched_rows}</strong> unmatched &rarr; <code>${
+                   escapeHtml(ag.out_value == null ? "null" : String(ag.out_value))}</code>` : ""}.</p>`
+            : "";
+
+        const gc = r.age_gender_group;
+        const genderNote = gc
+            ? `<p class="note">Added <code>age_gender</code> from
+               <code>${escapeHtml(gc.gender_source)}</code> + <code>${escapeHtml(gc.age_source)}</code> —
+               <strong>${gc.classified_rows}</strong> classified
+               (${["Woman", "Girl", "Man", "Boy"]
+                    .map(k => `${gc.counts[k]} ${k}`).join(", ")}),
+               <strong>${gc.unknown_rows}</strong> Unknown.</p>`
+            : "";
+
+        const stat = (n, l) => `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`;
+
+        const html = `
+            <div class="result">
+                <div class="banner${passed ? "" : " warn"}">
+                    <span class="ic">${passed ? "&#10003;" : "!"}</span>
+                    ${passed ? "Cleaning complete" : "Completed with warnings — review before use"}
+                </div>
+
+                <div class="stats">
+                    ${stat(`${r.original_rows ?? "–"} &rarr; ${r.cleaned_rows ?? "–"}`, "Rows (before &rarr; after)")}
+                    ${stat(r.values_changed_total ?? 0, "Values changed")}
+                    ${stat(r.flagged_rows ?? 0, "Rows flagged (kept)")}
+                </div>
+                ${mergeNote}
+                ${ageNote}
+                ${genderNote}
+
+                <div class="section-title">Cleaned data preview</div>
+                <div class="panel"><div class="table-scroll">${previewTable(data.preview)}</div></div>
+
+                <a class="download" href="/download/${encodeURIComponent(data.filename)}">
+                    &#8681; Download cleaned dataset
+                </a>
+            </div>
+        `;
+        document.querySelector(".container").insertAdjacentHTML("beforeend", html);
+    }
+
+    function previewTable(rows) {
+        if (!rows || !rows.length) return "<p style='padding:16px;color:#64748b'>No rows.</p>";
+        const cols = Object.keys(rows[0]);
+        let h = "<table><thead><tr>";
+        cols.forEach(c => h += `<th>${escapeHtml(c)}</th>`);
+        h += "</tr></thead><tbody>";
+        rows.forEach(row => {
+            h += "<tr>";
+            cols.forEach(c => h += `<td>${escapeHtml(row[c] ?? "")}</td>`);
+            h += "</tr>";
+        });
+        return h + "</tbody></table>";
+    }
+
+    function showError(status, detail) {
+        let kind = "unknown", message = "Cleaning failed.", failed = [];
+        if (detail && typeof detail === "object") {
+            kind = detail.error || "unknown";
+            message = detail.message || message;
+            failed = detail.failed_checks || [];
+        } else if (typeof detail === "string" && detail) {
+            message = detail;
+        }
+
+        const container = document.querySelector(".container");
+        container.querySelector(".error-panel")?.remove();
+
+        const list = failed.length
+            ? `<ul>${failed.map(c => `<li><strong>${escapeHtml(c.title || c.check)}</strong> — ${escapeHtml(c.detail)}</li>`).join("")}</ul>`
+            : "";
+
+        container.insertAdjacentHTML("beforeend", `
+            <div class="error-panel">
+                <span class="kind">${escapeHtml(ERROR_KIND_LABELS[kind] || "Error")}${status ? " · HTTP " + status : ""}</span>
+                <h2>Cleaning did not complete</h2>
+                <p>${escapeHtml(message)}</p>
+                ${list}
+                <button class="retry" onclick="retryCleaning()">Try again</button>
+            </div>
+        `);
+        container.querySelector(".error-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function retryCleaning() {
+        document.querySelector(".error-panel")?.remove();
+        const btn = document.getElementById("run-btn");
+        btn.disabled = false;
+        btn.textContent = "Clean dataset";
+        startCleaning();
+    }
+</script>
+
+</body>
+</html>

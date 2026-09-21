@@ -1,0 +1,18 @@
+# unrelated to the app
+oracleJdk-26/
+dir
+
+# caches / vcs / venvs
+**/__pycache__/
+*.py[cod]
+.git/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# local state that should come from the bind mounts, not the image
+uploads/*
+data/output/*
+project/server.log
+.env

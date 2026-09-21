@@ -1,0 +1,65 @@
+name: data-cleaning-app
+
+# The flow you asked for:
+#
+#   POST /jobs  (many files)
+#        -> api saves them, writes a job record in REDIS
+#        -> api pushes one Celery task per file onto REDIS (the broker)
+#        -> the worker(s) pull tasks and clean every file AT THE SAME TIME
+#           (Polars clean -> Pandera validate -> write outputs)
+#        -> each task writes its result back into REDIS
+#   GET /jobs/{id}  reads that back: per-file status + summary
+#
+# One `worker` service with --concurrency=8 => up to 8 files in parallel.
+# Need more? Add worker processes:   docker compose up --scale worker=3   (=> 24)
+
+x-app-env: &app-env
+  CELERY_BROKER_URL: redis://redis:6379/0      # the task queue
+  CELERY_RESULT_BACKEND: redis://redis:6379/1  # task return values / states
+  JOB_STORE_URL: redis://redis:6379/2          # our own job + per-file records
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build: .
+    command: uvicorn main:app --host 0.0.0.0 --port 8001
+    environment: *app-env
+    volumes:
+      - ./uploads:/app/uploads          # api writes the uploads here...
+      - ./data:/app/data                # ...and serves cleaned files from here
+      - ./dataset:/app/dataset          # age-range reference file(s)
+    ports:
+      - "8001:8001"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    # prefork pool = separate OS processes = true parallel cleaning on Linux.
+    command: celery -A celery_app.celery_app worker --loglevel=info --concurrency=8
+    environment: *app-env
+    volumes:
+      - ./uploads:/app/uploads          # same mounts as the api, so a worker
+      - ./data:/app/data                # sees the uploaded files and writes back
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redis-data:

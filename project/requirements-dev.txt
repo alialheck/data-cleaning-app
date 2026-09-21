@@ -1,0 +1,11 @@
+# Test / dev extras.  Install with:  pip install -r requirements-dev.txt
+-r requirements.txt
+
+fakeredis==2.37.1   # in-memory Redis for tests/test_jobs.py (no server needed)
+
+# --- optional accelerators for app/etl/normalize.py -------------------------
+# All have pure-Python fallbacks; install to improve value normalization.
+# rapidfuzz     # faster / better fuzzy scorers
+# pycountry     # full ISO 3166 / 4217 / 639 reference (beyond the built-in seed)
+# unidecode     # transliteration (Arabic/CJK/... -> Latin)   [already present]
+# anthropic     # semantic verifier (step 6); also needs ANTHROPIC_API_KEY
