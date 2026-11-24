@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+
+{% block title %}Access requests{% endblock %}
+{% block hero_class %}compact{% endblock %}
+
+{% block hero %}
+<h1 data-anim="hero">Access requests</h1>
+<p data-anim="hero">Approve the people who may use the Data Cleaner. Turning an account off signs it out at once.</p>
+{% endblock %}
+
+{% block content %}
+<div class="rules" data-anim="rise">
+    <p id="message" class="error" role="alert"></p>
+    <h2>Waiting for you</h2>
+    <div id="pending"><p class="muted">Loading…</p></div>
+    <h2>Accounts</h2>
+    <div id="accounts"></div>
+    <p><button id="prev" class="btn small line" type="button">Previous</button>
+       <button id="next" class="btn small line" type="button">Next</button></p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // names are inserted with textContent, never as HTML
+    const $ = id => document.getElementById(id), PAGE = 50;
+    let offset = 0;
+
+    function el(tag, text, props) {
+        const e = document.createElement(tag);
+        if (text !== undefined) e.textContent = text;
+        return Object.assign(e, props || {});
+    }
+    const when = t => t ? new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "never";
+
+    async function api(url, method) {
+        const res = await fetch(url, { method: method || "GET" });
+        if (res.status === 401) { Amel.signIn(); return new Promise(() => {}); }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request failed.");
+        return data;
+    }
+
+    function button(label, cls, user, action, question) {
+        const b = el("button", label, { className: "btn small " + cls, type: "button" });
+        b.setAttribute("aria-label", `${label} ${user.username}`);
+        b.onclick = async () => {
+            if (question && !confirm(question)) return;
+            b.disabled = true;
+            let error = "";
+            try { await api(`/api/admin/users/${user.id}/${action}`, "POST"); } catch (e) { error = e.message; }
+            await reload();
+            $("message").textContent = error;
+        };
+        return b;
+    }
+
+    function row(user, detail, ...buttons) {
+        const card = el("div", undefined, { className: "card person" });
+        const text = el("div");
+        text.append(el("h3", user.username, { dir: "auto" }), el("p", detail, { className: "muted" }));
+        const actions = el("div", undefined, { className: "person-actions" });
+        actions.append(...buttons);
+        card.append(el("span", user.username[0].toUpperCase(), { className: "avatar", ariaHidden: "true" }), text, actions);
+        return card;
+    }
+
+    async function load() {
+        const { users, pending } = await api(`/api/admin/users?limit=${PAGE}&offset=${offset}`);
+        const waiting = users.filter(u => u.status === "pending").map(u => row(u, `Requested ${when(u.created)}`,
+            button("Approve", "", u, "approve"),
+            button("Reject", "line bad", u, "reject", `Reject the request from ${u.username}?`)));
+        const others = users.filter(u => u.status !== "pending").map(u => row(u,
+            u.role === "admin" ? "Administrator" : `${u.status === "approved" ? "Active" : "Turned off"} · last sign-in: ${when(u.last_login)}`,
+            ...(u.role === "admin" ? [] : u.status === "approved"
+                ? [button("Turn off", "line bad", u, "disable", `Turn off access for ${u.username}?`)]
+                : [button("Turn on", "line", u, "enable")])));
+        const none = text => el("p", text, { className: "muted" });
+        $("pending").replaceChildren(...(waiting.length ? waiting : [none("No open requests.")]));
+        $("accounts").replaceChildren(...(others.length ? others : [none("No accounts on this page.")]));
+        $("prev").disabled = offset === 0;
+        $("next").disabled = users.length < PAGE;
+        Amel.badge(pending);
+    }
+    const reload = () => load().catch(e => { $("message").textContent = e.message; });
+    $("prev").onclick = () => { offset = Math.max(0, offset - PAGE); reload(); };
+    $("next").onclick = () => { offset += PAGE; reload(); };
+    reload();
+</script>
+{% endblock %}

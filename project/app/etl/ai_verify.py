@@ -10,10 +10,12 @@ callable, if one is configured, which returns::
 This module provides:
 
 * :func:`noop_verifier` - always "not sure"; MEDIUM groups then go to review.
-* :class:`ClaudeVerifier` - asks Claude (Anthropic API).  Requires the
-  ``anthropic`` package and an ``ANTHROPIC_API_KEY``; raises
-  :class:`VerifierUnavailable` from ``__call__`` otherwise so the normalizer
-  cleanly falls back to human review.
+* :class:`OllamaVerifier` - asks a LOCAL Ollama model.  Raises
+  :class:`VerifierUnavailable` when it cannot run, so the normalizer cleanly
+  falls back to human review.
+* :class:`OllamaClient` - the one place this app talks to a model.  Standard
+  library only; refuses remote hosts and cloud-hosted models, so no data can
+  leave this machine.
 
 The normalizer caches every verdict (see ``MappingCache``), so each distinct
 group is sent to the model at most once.
@@ -21,8 +23,12 @@ group is sent to the model at most once.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import time
+import urllib.request
+from urllib.parse import urlsplit
 
 
 class VerifierUnavailable(RuntimeError):
@@ -56,61 +62,109 @@ _INSTRUCTIONS = (
 )
 
 
-class ClaudeVerifier:
-    """Semantic verifier backed by the Anthropic Messages API."""
+_LOCAL_NAMES = {"localhost", "ollama", "host.docker.internal"}
+DEFAULT_MODEL = "gemma3:latest"
 
-    def __init__(self, model="claude-sonnet-5", *, api_key=None, max_tokens=400,
-                 timeout=30):
-        self.model = model
-        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
-        self.max_tokens = max_tokens
-        self.timeout = timeout
-        self._client = None
 
-    def _client_or_raise(self):
-        if self._client is not None:
-            return self._client
-        if not self.api_key:
-            raise VerifierUnavailable("ANTHROPIC_API_KEY is not set")
+def _local_url(url):
+    """``url`` if it is on this machine / Docker host, else ValueError."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        local = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = host in _LOCAL_NAMES
+    if parts.scheme != "http" or not local:
+        raise ValueError(f"OLLAMA_URL must be a local address (got {url!r})")
+    return url.rstrip("/")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# no proxies and no redirects: a request goes to the local server or nowhere
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+class OllamaClient:
+    def __init__(self, model=None, timeout=None):
+        self.model = model or os.environ.get("OLLAMA_MODEL") or DEFAULT_MODEL
+        if "cloud" in self.model.lower():
+            raise ValueError("cloud-hosted models are not allowed (local only)")
+        self.url = _local_url(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434")
+        self.timeout = float(timeout or os.environ.get("OLLAMA_TIMEOUT") or 120)
+        self.last_seconds = 0.0
+
+    def chat_json(self, system, user, schema, *, seed=1):
+        """One schema-constrained reply as a Python object."""
+        body = json.dumps({
+            "model": self.model, "stream": False, "format": schema,
+            "keep_alive": "5m",
+            "options": {"temperature": 0, "seed": seed, "num_ctx": 4096,
+                        "num_predict": 2048},
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }).encode("utf-8")
+        started = time.perf_counter()
         try:
-            import anthropic
-        except ImportError as exc:
-            raise VerifierUnavailable(f"the 'anthropic' package is missing ({exc})")
-        self._client = anthropic.Anthropic(api_key=self.api_key,
-                                           timeout=self.timeout)
-        return self._client
+            request = urllib.request.Request(
+                self.url + "/api/chat", body, {"Content-Type": "application/json"})
+            with _opener.open(request, timeout=self.timeout) as resp:
+                reply = json.load(resp)
+        except Exception as exc:                  # down / model missing / timeout
+            raise VerifierUnavailable(f"Ollama call failed ({exc})") from exc
+        self.last_seconds = round(time.perf_counter() - started, 2)
+        # malformed output is the model's fault, not an outage -> ValueError
+        return json.loads(reply["message"]["content"])
+
+    def map_values(self, system, prompt, values, allowed=None, *, seed=1):
+        """{value: result} for exactly the given values.  Answers are keyed by
+        position and all required, so the model can neither skip a value nor
+        invent one; results are limited to ``allowed`` when given."""
+        result = {"type": "string"}
+        if allowed:
+            result["enum"] = list(allowed)
+        keys = {f"v{i}": v for i, v in enumerate(values, 1)}
+        schema = {"type": "object", "required": list(keys),
+                  "properties": {k: result for k in keys}}
+        user = prompt + (f"\nAllowed answers: {json.dumps(allowed, ensure_ascii=False)}"
+                         if allowed else "")
+        user += ("\nAnswer each value under its own key.\nvalues: "
+                 + json.dumps(keys, ensure_ascii=False))
+        data = self.chat_json(system, user, schema, seed=seed)
+        out = {}
+        for key, value in keys.items():
+            answer = data.get(key)
+            if not isinstance(answer, str):
+                raise ValueError("model skipped a value")
+            out[value] = answer if not allowed or answer in allowed else "unknown"
+        return out
+
+
+class OllamaVerifier:
+    """Semantic verifier backed by a local Ollama model."""
+
+    def __init__(self, model=None):
+        self.client = OllamaClient(model)
 
     def __call__(self, column_name, column_type, values, context):
-        client = self._client_or_raise()
-        counts = (context or {}).get("counts") or {}
-        listing = "\n".join(
-            f"  - {v!r}"
-            + (f"  (appears {counts[v]}x)" if counts.get(v) else "")
-            + (f"  [reference match: {context['reference_hits'][v]}]"
-               if (context or {}).get("reference_hits", {}).get(v) else "")
-            for v in values
-        )
         user = (
-            f"Column name: {column_name!r}\n"
-            f"Likely column type: {column_type}\n"
-            f"Values to compare:\n{listing}\n\n"
+            f"Column name: {column_name!r}\nLikely column type: {column_type}\n"
+            f"Values to compare: {json.dumps(list(values), ensure_ascii=False)}\n\n"
             + _INSTRUCTIONS.format(ctype=column_type)
         )
-        try:
-            resp = client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                system=_SYSTEM,
-                messages=[{"role": "user", "content": user}],
-            )
-            text = "".join(
-                block.text for block in resp.content
-                if getattr(block, "type", None) == "text"
-            ).strip()
-        except Exception as exc:                       # network / auth / quota
-            raise VerifierUnavailable(f"Anthropic API call failed ({exc})")
-
-        return _parse_verdict(text)
+        schema = {
+            "type": "object",
+            "required": ["same_entity", "canonical_value", "confidence", "reason"],
+            "properties": {
+                "same_entity": {"type": "boolean"},
+                "canonical_value": {"type": ["string", "null"]},
+                "confidence": {"type": "number"}, "reason": {"type": "string"}},
+        }
+        data = self.client.chat_json(_SYSTEM, user, schema)
+        return _parse_verdict(json.dumps(data))
 
 
 def _parse_verdict(text):
@@ -139,9 +193,8 @@ def build_verifier(spec):
     """Turn a config value into a verifier callable.
 
     ``None`` / ``False`` -> None (MEDIUM groups go to review).
-    ``"claude"`` / ``"anthropic"`` -> :class:`ClaudeVerifier` (lazy - only
-    fails when actually called without a key / package).
-    ``dict`` -> ``ClaudeVerifier(**dict)``.
+    ``"ollama"`` / ``"ai"`` -> :class:`OllamaVerifier` (local only).
+    ``{"model": name}`` -> ``OllamaVerifier(model=name)``.
     a callable is returned as-is.
     """
     if not spec:
@@ -149,9 +202,9 @@ def build_verifier(spec):
     if callable(spec):
         return spec
     if isinstance(spec, str):
-        if spec.lower() in ("claude", "anthropic", "ai"):
-            return ClaudeVerifier()
+        if spec.lower() in ("ollama", "ai", "local"):
+            return OllamaVerifier()
         raise ValueError(f"unknown verifier {spec!r}")
-    if isinstance(spec, dict):
-        return ClaudeVerifier(**spec)
+    if isinstance(spec, dict) and set(spec) <= {"model"}:
+        return OllamaVerifier(**spec)
     raise ValueError(f"unusable verifier spec: {spec!r}")

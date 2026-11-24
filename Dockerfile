@@ -22,7 +22,8 @@ COPY dataset/ /app/dataset/
 RUN mkdir -p /app/uploads /app/data/output /app/dataset
 
 WORKDIR /app/project
-EXPOSE 8001
+EXPOSE 8443
 
 # Default process is the API; docker-compose overrides `command` for the worker.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+ENV HTTPS_BIND=0.0.0.0
+CMD ["python", "serve.py"]

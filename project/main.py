@@ -3,28 +3,36 @@ import asyncio
 import json
 import logging
 import os
+import secrets
+import shutil
+from contextlib import asynccontextmanager
 
 from fastapi import (
-    FastAPI, Request, File, Form, UploadFile, Body, HTTPException,
+    FastAPI, Request, File, Form, UploadFile, Body, Depends, HTTPException,
 )
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app import auth
 from app.io import (
     ALLOWED_EXTENSIONS,
     BASE_DIR,
-    OUTPUT_DIR,
     PREVIEW_ROWS,
-    UPLOAD_DIR,
+    FileTooLarge,
     OutputWriteError,
+    Workspace,
     clean_file_to_outputs,
     read_dataset,
     safe_path,
     secure_name,
     summarize_result,
+    workspace,
 )
+from app.limits import MAX_UPLOAD_MB, BodyLimit
 from app.etl.clean import PipelineError
+from app.etl import learning, rule_store
+from app.etl.rules import RuleError
 from app.etl.profile import profile_dataset
 from app.etl.rulesets import detect_ruleset
 
@@ -52,10 +60,25 @@ BATCH_CONCURRENCY = int(
 )
 
 
-app = FastAPI(title="Data Cleaning App")
+@asynccontextmanager
+async def lifespan(_app):
+    await asyncio.to_thread(auth.sync_admin)
+    yield
+
+
+app = FastAPI(title="Data Cleaning App", lifespan=lifespan)
+app.add_middleware(BodyLimit)
+app.add_middleware(auth.AuthGuard)       # outermost: sign-in before any body is read
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+templates.env.globals["max_upload_mb"] = MAX_UPLOAD_MB
 
+# stylesheet, scripts and fonts - bundled, so pages never call another server
+app.mount(
+    "/static",
+    StaticFiles(directory=str(BASE_DIR / "templates" / "static")),
+    name="static",
+)
 app.mount(
     "/logo",
     StaticFiles(directory=str(BASE_DIR / "templates" / "logo")),
@@ -63,16 +86,102 @@ app.mount(
 )
 
 
+# --------------------------------------------------------------------------- #
+# Sign-in, access requests, administration
+# --------------------------------------------------------------------------- #
+def _auth_call(call, *args):
+    try:
+        return call(*args)
+    except auth.AuthError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+
+
+def _address(request):
+    return request.client.host if request.client else "unknown"
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    if request.state.user:
+        return RedirectResponse("/", 303)
+    return templates.TemplateResponse(request, "login.html")
+
+
+@app.post("/api/auth/login")
+def login(request: Request, username: str = Body(), password: str = Body()):
+    token = _auth_call(auth.login, username, password, _address(request))
+    response = JSONResponse({"success": True})
+    response.set_cookie(auth.cookie_name(request), token, max_age=auth.SESSION_SECONDS,
+                        httponly=True, samesite="lax", secure=request.url.scheme == "https")
+    return response
+
+
+@app.post("/api/auth/request")
+def request_access(request: Request, username: str = Body(), password: str = Body()):
+    _auth_call(auth.request_access, username, password, _address(request))
+    return {"success": True}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    auth.logout(request.cookies.get(auth.cookie_name(request)))
+    response = JSONResponse({"success": True})
+    response.delete_cookie(auth.cookie_name(request), httponly=True, samesite="lax",
+                           secure=request.url.scheme == "https")
+    return response
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page(request: Request):
+    return templates.TemplateResponse(request, "admin.html")
+
+
+@app.get("/api/admin/users")
+def admin_users(limit: int = 50, offset: int = 0):
+    return {"users": auth.list_users(max(1, min(limit, 200)), max(0, offset)),
+            "pending": auth.pending_count()}
+
+
+@app.post("/api/admin/users/{user_id}/{action}")
+def admin_decide(request: Request, user_id: int, action: str):
+    if action not in auth.ACTIONS:
+        raise HTTPException(status_code=404, detail="Not Found")
+    _auth_call(auth.decide, user_id, action, request.state.user["username"])
+    return {"success": True}
+
+
+# --------------------------------------------------------------------------- #
+# Files: every account works in its own private directories
+# --------------------------------------------------------------------------- #
+def my_files(request: Request) -> Workspace:
+    return workspace(request.state.user["folder"])
+
+
+def _save_upload(upload, dest, check=None):
+    """Stream an upload to disk.  It replaces an earlier file of the same name
+    only once it is complete (and ``check`` could read it)."""
+    part = dest.with_name(f".{secrets.token_hex(6)}.part{dest.suffix}")
+    try:
+        with open(part, "wb") as out:
+            shutil.copyfileobj(upload.file, out, 1024 * 1024)
+        result = check(part) if check else None
+        os.replace(part, dest)
+        return result
+    finally:
+        part.unlink(missing_ok=True)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def read_root(request: Request):
     return templates.TemplateResponse(
+        request,
         "user.html",
-        {"request": request}
     )
 
 
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+def upload_file(file: UploadFile = File(...), ws: Workspace = Depends(my_files)):
+    # plain ``def``: saving + reading a large file must not hold up other users
 
     name = secure_name(file.filename)
 
@@ -87,21 +196,15 @@ async def upload_file(file: UploadFile = File(...)):
             detail="Invalid file type. Please upload a CSV or Excel file.",
         )
 
-    file_location = safe_path(UPLOAD_DIR, name)
+    file_location = safe_path(ws.uploads, name)
 
     if file_location is None:
         raise HTTPException(status_code=400, detail="Invalid filename.")
 
     try:
-        content = await file.read()
-
-        with open(file_location, "wb") as f:
-            f.write(content)
-
-        df = read_dataset(file_location)
-
-    except HTTPException:
-        raise
+        df = _save_upload(file, file_location, read_dataset)
+    except FileTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     except Exception:
         logger.exception("upload failed for %r", name)
         raise HTTPException(status_code=400, detail="Could not read the file.")
@@ -116,10 +219,9 @@ async def upload_file(file: UploadFile = File(...)):
     }
 
 
-@app.get("/profile/{filename}", response_class=HTMLResponse)
-async def profile_file(request: Request, filename: str):
-
-    file_location = safe_path(UPLOAD_DIR, filename)
+def _uploaded_file(ws, filename):
+    """The path of one of the user's uploads, or the matching HTTP error."""
+    file_location = safe_path(ws.uploads, filename)
 
     if file_location is None:
         raise HTTPException(status_code=400, detail="Invalid filename.")
@@ -133,31 +235,43 @@ async def profile_file(request: Request, filename: str):
     if not file_location.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
 
+    return file_location
+
+
+@app.get("/profile/{filename}", response_class=HTMLResponse)
+def profile_file(request: Request, filename: str, ws: Workspace = Depends(my_files)):
+    """The workflow page, opened on an already-uploaded file."""
+    return templates.TemplateResponse(
+        request, "user.html", {"filename": _uploaded_file(ws, filename).name}
+    )
+
+
+@app.get("/api/profile/{filename}")
+def profile_data(filename: str, ws: Workspace = Depends(my_files)):
+    # plain ``def``: reading + profiling is CPU-bound, so it runs in the threadpool
+    file_location = _uploaded_file(ws, filename)
+
     try:
         df = read_dataset(file_location)
         _name, _preset_opts = detect_ruleset(df)
         profile = profile_dataset(df, _preset_opts)
         profile["preset"] = _name
-
-    except HTTPException:
-        raise
     except Exception:
         logger.exception("profile failed for %r", file_location.name)
         raise HTTPException(
             status_code=400, detail="Could not profile the file."
         )
 
-    return templates.TemplateResponse(
-        "profile.html",
-        {
-            "request": request,
-            "profile": profile,
-            "filename": file_location.name,
-        },
-    )
+    return profile
 
 
-def _clean_one_http(file_location, options):
+def _learn_later(result):
+    info = result["learning"]
+    if info["mode"] == "background" and info["queued_for_ai"]:
+        learning.start_background()
+
+
+def _clean_one_http(file_location, options, output_dir):
     """Shared body of /clean and /clean-batch: run the pipeline, map failures
     to HTTP status codes.  Returns the result dict from ``clean_file_to_outputs``.
 
@@ -169,7 +283,9 @@ def _clean_one_http(file_location, options):
          "failed_checks": [{"check", "title", "detail"}, ...]}
     """
     try:
-        return clean_file_to_outputs(file_location, options)
+        result = clean_file_to_outputs(file_location, options, output_dir)
+        _learn_later(result)
+        return result
     except PipelineError as e:
         logger.exception("pipeline self-check failed for %r",
                          file_location.name)
@@ -219,25 +335,13 @@ def _clean_one_http(file_location, options):
 
 
 @app.post("/clean/{filename}")
-async def clean_file(filename: str, options: dict | None = Body(default=None)):
+async def clean_file(filename: str, options: dict | None = Body(default=None),
+                     ws: Workspace = Depends(my_files)):
 
-    file_location = safe_path(UPLOAD_DIR, filename)
+    file_location = _uploaded_file(ws, filename)
 
-    if file_location is None:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
-
-    extension = os.path.splitext(file_location.name)[1].lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid file type. Please upload a CSV or Excel file.",
-        )
-
-    if not file_location.is_file():
-        raise HTTPException(status_code=404, detail="File not found.")
-
-    result = _clean_one_http(file_location, options)
+    # off the event loop: cleaning is CPU-bound and can take seconds
+    result = await asyncio.to_thread(_clean_one_http, file_location, options, ws.outputs)
     return {"success": True, **result}
 
 
@@ -292,9 +396,9 @@ async def upload_age_reference(file: UploadFile = File(...)):
 
 
 @app.get("/download/{filename}")
-async def download_file(filename: str):
+async def download_file(filename: str, ws: Workspace = Depends(my_files)):
 
-    file_path = safe_path(OUTPUT_DIR, filename)
+    file_path = safe_path(ws.outputs, filename)
 
     if file_path is None or not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
@@ -304,6 +408,78 @@ async def download_file(filename: str):
         filename=file_path.name,
         media_type="application/octet-stream",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Learned rules: review, corrections, rollback.  Plain ``def`` endpoints, so
+# SQLite and sandbox work runs in the threadpool.
+# --------------------------------------------------------------------------- #
+def _rule_call(call, *args, **kwargs):
+    try:
+        return {"success": True, "result": call(*args, **kwargs)}
+    except RuleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/rules", response_class=HTMLResponse)
+def rules_page(request: Request):
+    return templates.TemplateResponse(request, "rules.html")
+
+
+@app.get("/api/rules")
+def list_rules(limit: int = 50, offset: int = 0):
+    return {"rules": rule_store.list_rules(max(1, min(limit, 200)), max(0, offset)),
+            "stats": rule_store.stats()}
+
+
+@app.get("/api/rules/audit")
+def rules_audit(limit: int = 100, offset: int = 0):
+    return {"audit": rule_store.audit_log(max(1, min(limit, 500)), max(0, offset))}
+
+
+@app.post("/api/rules/learn")
+def learn_now():
+    """Retry queued issues (e.g. after Ollama was down)."""
+    learning.start_background()
+    return {"success": True}
+
+
+@app.post("/api/rules/reconsider")
+def reconsider_rules():
+    """Let the AI look again at values it had no answer for."""
+    return _rule_call(rule_store.reconsider)
+
+
+@app.post("/api/rules/{rule_id}/versions/{version}/approve")
+def approve_rule(rule_id: int, version: int,
+                 edits: dict[str, str] | None = Body(default=None, embed=True),
+                 exclude: list[str] | None = Body(default=None, embed=True)):
+    return _rule_call(learning.approve, rule_id, version,
+                      edits=edits, exclude=exclude or [])
+
+
+@app.post("/api/rules/{rule_id}/versions/{version}/reject")
+def reject_rule(rule_id: int, version: int):
+    return _rule_call(rule_store.reject, rule_id, version)
+
+
+@app.post("/api/rules/{rule_id}/rollback/{version}")
+def rollback_rule(rule_id: int, version: int):
+    return _rule_call(rule_store.rollback, rule_id, version)
+
+
+@app.post("/api/rules/{rule_id}/{state}")
+def toggle_rule(rule_id: int, state: str):
+    if state not in ("enable", "disable"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return _rule_call(rule_store.set_enabled, rule_id, state == "enable")
+
+
+@app.post("/api/corrections")
+def add_corrections(column: str = Body(min_length=1, max_length=200),
+                    corrections: dict[str, str] = Body(min_length=1, max_length=200)):
+    """Teach a fix: {"column": "city", "corrections": {"Beruit": "Beirut"}}."""
+    return _rule_call(learning.add_corrections, column, corrections)
 
 
 def _parse_options_form(options: str | None):
@@ -321,7 +497,7 @@ def _parse_options_form(options: str | None):
     return parsed
 
 
-async def _prepare_and_save_batch(files: list[UploadFile]):
+async def _prepare_and_save_batch(files: list[UploadFile], ws: Workspace):
     """Validate every upload, then save them all.  Rejects the whole batch on
     any bad name / type / in-batch duplicate.  Returns ``[(name, Path), ...]``.
     """
@@ -342,7 +518,7 @@ async def _prepare_and_save_batch(files: list[UploadFile]):
                 status_code=400,
                 detail=f"Duplicate filename in this batch: {name!r}.",
             )
-        dest = safe_path(UPLOAD_DIR, name)
+        dest = safe_path(ws.uploads, name)
         if dest is None:
             raise HTTPException(
                 status_code=400, detail=f"Invalid filename: {name!r}."
@@ -353,9 +529,7 @@ async def _prepare_and_save_batch(files: list[UploadFile]):
     saved = []
     for name, dest, upload in prepared:
         try:
-            content = await upload.read()
-            with open(dest, "wb") as out:
-                out.write(content)
+            await asyncio.to_thread(_save_upload, upload, dest)
         except Exception:
             logger.exception("failed saving %r for a batch", name)
             raise HTTPException(
@@ -370,6 +544,7 @@ async def _prepare_and_save_batch(files: list[UploadFile]):
 async def clean_batch(
     files: list[UploadFile] = File(...),
     options: str | None = Form(default=None),
+    ws: Workspace = Depends(my_files),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
@@ -380,7 +555,7 @@ async def clean_batch(
         )
 
     parsed_options = _parse_options_form(options)
-    saved = await _prepare_and_save_batch(files)
+    saved = await _prepare_and_save_batch(files, ws)
 
     semaphore = asyncio.Semaphore(BATCH_CONCURRENCY)
 
@@ -388,7 +563,7 @@ async def clean_batch(
         async with semaphore:
             try:
                 result = await asyncio.to_thread(
-                    clean_file_to_outputs, path, parsed_options
+                    clean_file_to_outputs, path, parsed_options, ws.outputs
                 )
             except PipelineError as exc:
                 return {"source": name, "status": "failed",
@@ -409,6 +584,7 @@ async def clean_batch(
                         "error": "read_or_clean_failed",
                         "message": f"{type(exc).__name__}: {exc}"}
 
+        _learn_later(result)
         summary = summarize_result(name, result)
         summary["status"] = "done"
         summary["preview"] = result["preview"]
@@ -456,6 +632,7 @@ def _job_store(call, *args, **kwargs):
 async def create_job(
     files: list[UploadFile] = File(...),
     options: str | None = Form(default=None),
+    ws: Workspace = Depends(my_files),
 ):
     _require_async()
 
@@ -463,14 +640,14 @@ async def create_job(
         raise HTTPException(status_code=400, detail="No files provided.")
 
     parsed_options = _parse_options_form(options)
-    saved = await _prepare_and_save_batch(files)
+    saved = await _prepare_and_save_batch(files, ws)
     names = [name for name, _ in saved]
 
-    job_id = _job_store(jobs.create_job, names, parsed_options)
+    job_id = _job_store(jobs.create_job, ws.folder, names, parsed_options)
 
     try:
         group(
-            run_file_pipeline.s(job_id, name, parsed_options) for name in names
+            run_file_pipeline.s(job_id, ws.folder, name, parsed_options) for name in names
         ).apply_async()
     except Exception:
         logger.exception("could not enqueue pipelines for job %s", job_id)
@@ -490,24 +667,25 @@ async def create_job(
 
 
 @app.get("/jobs")
-async def list_jobs(limit: int = 50):
+async def list_jobs(limit: int = 50, ws: Workspace = Depends(my_files)):
     _require_async()
-    return {"jobs": _job_store(jobs.list_jobs, limit=max(1, min(limit, 200)))}
+    return {"jobs": _job_store(jobs.list_jobs, ws.folder, limit=max(1, min(limit, 200)))}
 
 
 @app.get("/jobs/{job_id}")
-async def get_job(job_id: str):
+async def get_job(job_id: str, ws: Workspace = Depends(my_files)):
     _require_async()
-    job = _job_store(jobs.get_job, job_id)
+    job = _job_store(jobs.get_job, ws.folder, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return job
 
 
 @app.get("/jobs/{job_id}/download/{filename}")
-async def download_job_file(job_id: str, filename: str):
+async def download_job_file(job_id: str, filename: str,
+                            ws: Workspace = Depends(my_files)):
     _require_async()
-    job = _job_store(jobs.get_job, job_id)
+    job = _job_store(jobs.get_job, ws.folder, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
 
@@ -523,7 +701,7 @@ async def download_job_file(job_id: str, filename: str):
             detail="That file is not an output of this job (or it is not ready yet).",
         )
 
-    file_path = safe_path(OUTPUT_DIR, name)
+    file_path = safe_path(ws.outputs, name)
     if file_path is None or not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
 

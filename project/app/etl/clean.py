@@ -98,6 +98,7 @@ PIPELINE_PHASES = [
     ("2 CLEANING", [
         "2.1 unicode + whitespace normalization",
         "2.2 disguised missing -> null",
+        "2.2b learned rules (validated, approved rule library)",
         "2.3 PROFILE: infer a role for every column from its contents "
         "(identifier / boolean / datetime / month_name / numeric / categorical "
         "/ text / constant / empty); caller can pin roles via column_roles",
@@ -293,6 +294,13 @@ DEFAULT_OPTIONS = {
     "collapse_whitespace": True,          # "a   b" -> "a b"
     "unicode_normalize": "NFKC",          # None to disable
 
+    # -- learned rules (app/etl/rules.py) ---------------------------------- #
+    # approved rules to apply before profiling; supplied by app/io.py from the
+    # rule library, never by an HTTP caller
+    "learned_rules": [],
+    # report residual problems no rule covers (report["unknown_issues"])
+    "detect_unknown_issues": False,
+
     # -- column-role profiling (phase 1.5) ---------------------------------- #
     "role_inference": True,
     "column_roles": {},                  # {col: role} - pin a column's role
@@ -417,7 +425,7 @@ DEFAULT_OPTIONS = {
     #    "propagate": <bool>,                  # apply a learned mapping to every
     #                                          # other column of the same type
     #                                          # (default: True when apply!=high)
-    #    "verifier": None | "claude" | callable,   # semantic step 6 (optional)
+    #    "verifier": None | "ollama" | callable,   # semantic step 6 (optional)
     #    "cache_path": None | "mappings.json"}
     # Basic-normalize -> exact -> fuzzy -> transliteration -> abbreviation ->
     # (optional) semantic verify -> canonical mapping.  A group that trips a
@@ -1412,6 +1420,10 @@ def infer_column_roles(df, options):
 # --------------------------------------------------------------------------- #
 # The pipeline
 # --------------------------------------------------------------------------- #
+_EASTERN_DIGITS_FROM = list("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹") + ["٫", "٬"]
+_EASTERN_DIGITS_TO = list("01234567890123456789") + [".", ","]
+
+
 def clean_dataset(df: pl.DataFrame, options=None):
     options = _resolve_options(options)
 
@@ -1426,14 +1438,14 @@ def clean_dataset(df: pl.DataFrame, options=None):
     # ================================================================= #
     # 1.1 Standardize column names --------------------------------------- #
     if options["standardize_columns"]:
-        new_columns, used = {}, {}
+        new_columns, used = {}, set()
         for column in df.columns:
-            new_name = _standardize_name(column)
-            if new_name in used:
-                used[new_name] += 1
-                new_name = f"{new_name}_{used[new_name]}"
-            else:
-                used[new_name] = 0
+            base = new_name = _standardize_name(column)
+            n = 0
+            while new_name in used:     # "a", "A", "a_1" -> a, a_1, a_1_1
+                n += 1
+                new_name = f"{base}_{n}"
+            used.add(new_name)
             new_columns[column] = new_name
         if any(old != new for old, new in new_columns.items()):
             renamed = sum(1 for o, n in new_columns.items() if o != n)
@@ -1532,6 +1544,10 @@ def clean_dataset(df: pl.DataFrame, options=None):
             e = pl.col(c)
             if options["unicode_normalize"]:
                 e = e.str.normalize(options["unicode_normalize"])
+                # Arabic-Indic / Persian digits (and the Arabic decimal +
+                # thousands marks) -> ASCII, so "٢٥" parses as 25 instead of
+                # failing the numeric cast and losing the whole row.
+                e = e.str.replace_many(_EASTERN_DIGITS_FROM, _EASTERN_DIGITS_TO)
             if options["collapse_whitespace"]:
                 e = e.str.replace_all(r"\s+", " ")
             if options["trim_whitespace"]:
@@ -1583,6 +1599,40 @@ def clean_dataset(df: pl.DataFrame, options=None):
                     before, df.select([_ROW_ID, *string_columns]), string_columns,
                     "missing_values", "disguised-missing token -> null"))
 
+    # 2.2b Learned rules - BEFORE profiling, so "12 kg" profiles as a number. --
+    learned_applied, learned_failures = [], []
+    untouchable = (
+        set(options["id_columns"] or []) | set(options["downcast_exclude"])
+        | {c for c, r in (options["column_roles"] or {}).items()
+           if r in ("identifier", "ignore")}
+    )
+    if options["learned_rules"]:
+        from app.etl.rules import apply_rules
+
+        text_cols = _string_columns(df)
+        before = df.select([_ROW_ID, *text_cols])
+        df, learned_applied, learned_failures = apply_rules(
+            df, options["learned_rules"], protected=untouchable,
+            junk_upper=_junk_upper(options),
+            strip_chars=options["numeric_strip_chars"] or "",
+            only_columns=text_cols,
+        )
+        for hit in learned_applied:
+            unit = f" (unit {hit['unit_removed']!r})" if hit["unit_removed"] else ""
+            _log(change_log, step="learned_rules",
+                 rule=f"{hit['column']}: learned rule #{hit['rule_id']} "
+                      f"v{hit['version']} {hit['kind']}{unit}",
+                 action="fill", column=hit["column"], values=hit["cells"])
+        if learned_applied:
+            touched = sorted({h["column"] for h in learned_applied})
+            transformations.append(f"Applied learned rules: {touched}")
+            if change_frames is not None:
+                for c in touched:
+                    ids = ", ".join(f"#{h['rule_id']} v{h['version']}"
+                                    for h in learned_applied if h["column"] == c)
+                    change_frames.extend(_diff_cells(
+                        before, df, [c], "learned_rules", f"learned rule {ids}"))
+
     # 2.3 PROFILE - infer a role for every column from its (now clean) contents.
     column_roles = infer_column_roles(df, options)
     roles_by_name = {c: info["role"] for c, info in column_roles.items()}
@@ -1614,6 +1664,20 @@ def clean_dataset(df: pl.DataFrame, options=None):
     date_role_cols = [
         c for c in _role_is("datetime") if c not in protected
     ]
+
+    unknown_issues = []
+    if options["detect_unknown_issues"]:
+        from app.etl.rules import detect_issues
+
+        try:
+            unknown_issues = detect_issues(
+                df, roles_by_name, protected=protected | untouchable,
+                junk_upper=_junk_upper(options),
+                strip_chars=options["numeric_strip_chars"] or "",
+            )
+        except Exception as exc:  # noqa: BLE001 - advisory, must not break a run
+            _log(change_log, step="learned_rules",
+                 rule=f"issue detection skipped ({exc})", action="skip")
 
     # 2.5 Junk tokens inside NUMERIC / DATETIME columns -> null ---------- #
     #     (case-insensitive; e.g. ERROR / UNKNOWN / #DIV/0! in `quantity`).
@@ -2916,6 +2980,8 @@ def clean_dataset(df: pl.DataFrame, options=None):
         "fuzzy_clusters": fuzzy_clusters,
         "fuzzy_canonicalized": fuzzy_canonicalized,
         "value_normalization": value_normalization,
+        "learned_rules": {"applied": learned_applied, "failures": learned_failures},
+        "unknown_issues": unknown_issues,
         "age_group": age_group_info,
         "age_gender_group": age_gender_info,
         "boolean_columns_normalized": boolean_columns,

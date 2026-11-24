@@ -16,3 +16,7 @@ uploads/*
 data/output/*
 project/server.log
 .env
+
+data/rules/
+data/auth/
+data/tls/

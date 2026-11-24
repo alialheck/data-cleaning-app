@@ -18,6 +18,13 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project/ on path
 
+import os, tempfile  # noqa: E401 - isolate from the real rule library / AI
+
+os.environ["AI_LEARNING"] = "off"
+os.environ["RULES_DB"] = os.path.join(tempfile.mkdtemp(), "rules.db")
+os.environ["UPLOAD_DIR"] = tempfile.mkdtemp()      # never the real files
+os.environ["OUTPUT_DIR"] = tempfile.mkdtemp()
+
 # --- eager Celery + in-memory job store, BEFORE importing main --------------- #
 from celery_app import celery_app  # noqa: E402
 
@@ -34,8 +41,8 @@ jobs.set_client(fakeredis.FakeRedis(decode_responses=True))
 import main  # noqa: E402
 from fastapi import UploadFile  # noqa: E402
 
-OUTPUT = main.OUTPUT_DIR
-UPLOADS = main.UPLOAD_DIR
+WS = main.workspace("0" * 16)
+UPLOADS, OUTPUT = WS.uploads, WS.outputs
 
 
 def _run(coro):
@@ -94,27 +101,27 @@ def _cleanup_job(job: dict):
 # --------------------------------------------------------------------------- #
 def check_job_store_lifecycle():
     _fresh_store()
-    job_id = jobs.create_job(["a.csv", "b.csv", "c.csv"], {"foo": 1})
-    job = jobs.get_job(job_id)
+    job_id = jobs.create_job(WS.folder, ["a.csv", "b.csv", "c.csv"], {"foo": 1})
+    job = jobs.get_job(WS.folder, job_id)
     assert job["status"] == "pending" and job["total"] == 3
     assert job["options"] == {"foo": 1}
     assert [f["name"] for f in job["files"]] == ["a.csv", "b.csv", "c.csv"]
 
     jobs.mark_file_running(job_id, "a.csv", "task-a")
-    assert jobs.get_job(job_id)["status"] == "running"
+    assert jobs.get_job(WS.folder, job_id)["status"] == "running"
 
     jobs.mark_file_done(job_id, "a.csv", {"artifacts": {"filename": "cleaned_a.csv"}})
     jobs.mark_file_done(job_id, "b.csv", {"artifacts": {"filename": "cleaned_b.csv"}})
-    assert jobs.get_job(job_id)["status"] == "running"      # c.csv still pending
+    assert jobs.get_job(WS.folder, job_id)["status"] == "running"      # c.csv still pending
 
     jobs.mark_file_failed(job_id, "c.csv", "kaboom")
-    job = jobs.get_job(job_id)
+    job = jobs.get_job(WS.folder, job_id)
     assert job["status"] == "completed"
     assert job["counts"] == {"pending": 0, "running": 0, "done": 2, "failed": 1}
     assert next(f for f in job["files"] if f["name"] == "c.csv")["error"] == "kaboom"
 
-    assert jobs.get_job("does-not-exist") is None
-    listing = jobs.list_jobs()
+    assert jobs.get_job(WS.folder, "does-not-exist") is None
+    listing = jobs.list_jobs(WS.folder)
     assert listing and listing[0]["job_id"] == job_id
     print("  OK  job store: pending -> running -> completed, counts + error + 404")
 
@@ -125,11 +132,11 @@ def check_job_store_lifecycle():
 def check_jobs_route_happy_path():
     _fresh_store()
     files = [_upload(f"job_batch_{i}.csv", _dirty_cafe_csv(400, i)) for i in range(3)]
-    res = _run(main.create_job(files=files, options=None))
+    res = _run(main.create_job(ws=WS, files=files, options=None))
     assert res["success"] and len(res["files"]) == 3
     assert res["status"] == "pending" and res["status_url"] == f"/jobs/{res['job_id']}"
 
-    job = _run(main.get_job(res["job_id"]))
+    job = _run(main.get_job(res["job_id"], WS))
     try:
         assert job["status"] == "completed", job
         assert job["counts"]["done"] == 3 and job["counts"]["failed"] == 0
@@ -154,17 +161,28 @@ def check_jobs_route_happy_path():
         assert sum(cl[c].null_count() for c in cl.columns) == 0
 
         # download is scoped to the job
-        dl = _run(main.download_job_file(res["job_id"], first))
+        dl = _run(main.download_job_file(res["job_id"], first, WS))
         assert Path(dl.path).is_file()
         raised = False
         try:
-            _run(main.download_job_file(res["job_id"], "cleaned_something_else.csv"))
+            _run(main.download_job_file(res["job_id"], "cleaned_something_else.csv", WS))
         except main.HTTPException as exc:
             raised = exc.status_code == 404
         assert raised, "download must reject a file that is not this job's output"
 
         # list endpoint sees it
-        assert _run(main.list_jobs())["jobs"][0]["job_id"] == res["job_id"]
+        assert _run(main.list_jobs(ws=WS))["jobs"][0]["job_id"] == res["job_id"]
+
+        # another account sees none of it
+        other = main.workspace("1" * 16)
+        assert _run(main.list_jobs(ws=other))["jobs"] == []
+        for coro in (main.get_job(res["job_id"], other),
+                     main.download_job_file(res["job_id"], first, other)):
+            try:
+                _run(coro)
+                assert False, "another account reached the job"
+            except main.HTTPException as exc:
+                assert exc.status_code == 404
         print("  OK  /jobs: 3 files -> 3 parallel pipelines -> typed 100%-clean "
               "outputs, scoped download")
     finally:
@@ -182,9 +200,9 @@ def check_jobs_route_partial_failure():
     ]
     # an unknown option makes clean_dataset raise ValueError for every file
     res = _run(main.create_job(
-        files=files, options=json.dumps({"not_a_real_option": True})
+        ws=WS, files=files, options=json.dumps({"not_a_real_option": True})
     ))
-    job = _run(main.get_job(res["job_id"]))
+    job = _run(main.get_job(res["job_id"], WS))
     try:
         assert job["status"] == "completed"
         assert job["counts"]["failed"] == 2
@@ -201,8 +219,8 @@ def check_jobs_route_partial_failure():
         _upload("job_ok.csv", _dirty_cafe_csv(300, 11)),
         _upload("job_bad.csv", _dirty_cafe_csv(300, 12)),
     ]
-    res = _run(main.create_job(files=files, options=None))
-    job = _run(main.get_job(res["job_id"]))
+    res = _run(main.create_job(ws=WS, files=files, options=None))
+    job = _run(main.get_job(res["job_id"], WS))
     try:
         assert job["status"] == "completed" and job["counts"]["done"] == 2
     finally:
@@ -224,25 +242,25 @@ def check_jobs_route_bad_input():
         return False
 
     assert expect_400(main.create_job(
-        files=[_upload("data.txt", b"nope")], options=None
+        ws=WS, files=[_upload("data.txt", b"nope")], options=None
     )), "non-CSV/Excel must be rejected"
 
     assert expect_400(main.create_job(
-        files=[_upload("dup.csv", b"a,b\n1,2\n"), _upload("dup.csv", b"a,b\n3,4\n")],
+        ws=WS, files=[_upload("dup.csv", b"a,b\n1,2\n"), _upload("dup.csv", b"a,b\n3,4\n")],
         options=None,
     )), "duplicate filename in one batch must be rejected"
 
     assert expect_400(main.create_job(
-        files=[_upload("ok.csv", b"a,b\n1,2\n")], options="{not json}",
+        ws=WS, files=[_upload("ok.csv", b"a,b\n1,2\n")], options="{not json}",
     )), "malformed options JSON must be rejected"
 
     assert expect_400(main.create_job(
-        files=[_upload("ok.csv", b"a,b\n1,2\n")], options="[1,2,3]",
+        ws=WS, files=[_upload("ok.csv", b"a,b\n1,2\n")], options="[1,2,3]",
     )), "non-object options JSON must be rejected"
 
     raised = False
     try:
-        _run(main.get_job("unknown-id-xyz"))
+        _run(main.get_job("unknown-id-xyz", WS))
     except main.HTTPException as exc:
         raised = exc.status_code == 404
     assert raised

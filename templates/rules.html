@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+
+{% block title %}Learned rules{% endblock %}
+{% block hero_class %}compact{% endblock %}
+
+{% block hero %}
+<h1 data-anim="hero">Learned rules</h1>
+<p data-anim="hero">Proposals change nothing until you approve them. Check every row: the AI can be wrong.</p>
+{% endblock %}
+
+{% block content %}
+<div class="rules">
+    <p id="message" class="error" role="alert"></p>
+    <div id="stats" class="stats" data-anim="rise"><div class="stat"><div class="l">Loading…</div></div></div>
+    <div data-anim="rise">
+        <h2>Waiting for review</h2><div id="pending"></div>
+        <h2>Library</h2><div id="library"></div>
+        <p><button id="prev" class="btn small line" type="button">Previous</button>
+           <button id="next" class="btn small line" type="button">Next</button>
+           <button id="retry" class="btn small line" type="button">Retry queued issues</button></p>
+        <h2>Teach a correction</h2>
+        <form id="teach" class="card">
+            <label>Column <input type="text" name="column" required maxlength="200" dir="auto"></label>
+            <label>Wrong value <input type="text" name="from" required maxlength="80" dir="auto"></label>
+            <label>Correct value <input type="text" name="to" required maxlength="80" dir="auto"></label>
+            <button class="btn">Save correction</button>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  // all data is inserted with textContent / value, never as HTML
+  const $ = id => document.getElementById(id), PAGE = 50;
+  let offset = 0;
+  function el(tag, text, props) {
+    const e = document.createElement(tag);
+    if (text !== undefined) e.textContent = text;
+    return Object.assign(e, props || {});
+  }
+  async function api(url, body) {
+    $("message").textContent = "";
+    const res = await fetch(url, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 401) { Amel.signIn(); return new Promise(() => {}); }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Request failed.");
+    return data;
+  }
+  function action(label, cls, run) {
+    const b = el("button", label, { className: "btn small " + cls, type: "button" });
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await run(); await load(); } catch (e) { $("message").textContent = e.message; window.scrollTo(0, 0); }
+      b.disabled = false;
+    };
+    return b;
+  }
+  const title = r => `#${r.id} ${r.kind.replace("_", " ")} · column "${r.column}"`;
+  function pendingCard(r, v) {
+    const card = el("div", undefined, { className: "card" });
+    card.append(el("h3", `${title(r)} · v${v.version}`),
+      el("p", `Source: ${v.source} · agreement ${Math.round(v.confidence * 100)}%`, { className: "muted" }));
+    const inputs = [], rows = v.evidence.rows || {};
+    if (v.spec.map) {
+      const table = el("table"), head = el("tr");
+      ["Use", "Value", "Becomes", "Rows"].forEach(h => head.append(el("th", h)));
+      table.append(head);
+      for (const [src, dst] of Object.entries(v.spec.map)) {
+        const tr = el("tr"), use = el("input", undefined, { type: "checkbox", checked: true }),
+          to = el("input", undefined, { type: "text", value: dst, dir: "auto", maxLength: 80 });
+        use.setAttribute("aria-label", "Use " + src);
+        to.setAttribute("aria-label", "Becomes");
+        [use, el("bdi", src), to, el("span", rows[src] ?? "")].forEach(c => {
+          const td = el("td"); td.append(c); tr.append(td); });
+        inputs.push({ src, dst, use, to });
+        table.append(tr);
+      }
+      const wrap = el("div", undefined, { className: "wrap" });
+      wrap.append(table);
+      card.append(wrap);
+    } else {
+      card.append(el("p", `Remove the unit "${v.spec.affix}" so the column becomes numeric.`));
+    }
+    const base = `/api/rules/${r.id}/versions/${v.version}`;
+    card.append(action("Approve", "navy", () => {
+      const edits = {}, exclude = [];
+      inputs.forEach(i => {
+        if (!i.use.checked) exclude.push(i.src);
+        else if (i.to.value !== i.dst) edits[i.src] = i.to.value;
+      });
+      return api(base + "/approve", { edits, exclude });
+    }), action("Reject", "line bad", () => api(base + "/reject", {})));
+    return card;
+  }
+  function libraryCard(r) {
+    const act = r.versions.find(v => v.version === r.active_version);
+    const card = el("div", undefined, { className: "card" });
+    card.append(
+      el("h3", `${title(r)} · v${r.active_version}${r.enabled ? "" : " (disabled)"}`),
+      el("p", `Confidence ${Math.round(r.confidence * 100)}% · used ${r.successes} · failed ${r.failures} · corrected ${r.corrections} · ${act.source}`, { className: "muted" }),
+      el("p", act.spec.map
+        ? Object.entries(act.spec.map).slice(0, 30).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; ")
+        : `${act.spec.side} "${act.spec.affix}"`),
+      action(r.enabled ? "Disable" : "Enable", "line",
+        () => api(`/api/rules/${r.id}/${r.enabled ? "disable" : "enable"}`, {})));
+    r.versions.filter(v => v.status === "superseded" && !v.evidence.delta).slice(0, 5).forEach(v =>
+      card.append(action(`Roll back to v${v.version}`, "line", () => api(`/api/rules/${r.id}/rollback/${v.version}`, {}))));
+    return card;
+  }
+  async function load() {
+    const data = await api(`/api/rules?limit=${PAGE}&offset=${offset}`), s = data.stats;
+    $("stats").replaceChildren(...[["Active rules", s.active_rules], ["To review", s.pending],
+      ["Queued issues", s.open_issues], ["AI calls so far", s.ai_calls]].map(([k, v]) => {
+        const d = el("div", undefined, { className: "stat" });
+        d.append(el("div", v, { className: "n" }), el("div", k, { className: "l" })); return d; }));
+    const pending = data.rules.flatMap(r => r.versions.filter(v => v.status === "pending").map(v => pendingCard(r, v)));
+    const library = data.rules.filter(r => r.active_version !== null).map(libraryCard);
+    $("pending").replaceChildren(...(pending.length ? pending : [el("p", "Nothing to review.", { className: "muted" })]));
+    $("library").replaceChildren(...(library.length ? library : [el("p", "No rules yet.", { className: "muted" })]));
+    $("prev").disabled = offset === 0;
+    $("next").disabled = data.rules.length < PAGE;
+  }
+  const fail = e => { $("message").textContent = e.message; };
+  const reload = () => load().catch(fail);
+  $("prev").onclick = () => { offset = Math.max(0, offset - PAGE); reload(); };
+  $("next").onclick = () => { offset += PAGE; reload(); };
+  $("retry").onclick = () => api("/api/rules/learn", {}).then(reload, fail);
+  $("teach").onsubmit = async e => {
+    e.preventDefault();
+    const f = e.target, b = f.querySelector("button");
+    b.disabled = true;
+    try {
+      await api("/api/corrections", { column: f.elements.column.value,
+        corrections: { [f.elements.from.value]: f.elements.to.value } });
+      f.reset();
+      await load();
+    } catch (err) { fail(err); window.scrollTo(0, 0); }
+    b.disabled = false;
+  };
+  reload();
+</script>
+{% endblock %}

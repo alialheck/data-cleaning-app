@@ -13,13 +13,19 @@ the worker containers can share one bind mount.
 """
 
 import json
+import logging
 import os
+import re
+import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 import polars as pl
 
-from app.etl.clean import clean_dataset
+from app.etl import learning, rule_store
+from app.etl.clean import PipelineError, clean_dataset
 from app.etl.rulesets import detect_ruleset, merge_options
+from app.limits import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 
 
 # ``project/app/io.py`` -> parents[2] == the repo root that holds
@@ -39,6 +45,26 @@ DATASET_DIR = Path(os.environ.get("DATASET_DIR") or (BASE_DIR / "dataset")).reso
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(DATASET_DIR, exist_ok=True)
+
+
+class Workspace(NamedTuple):
+    """One account's private files."""
+    folder: str
+    uploads: Path
+    outputs: Path
+
+
+_FOLDER = re.compile(r"[0-9a-f]{16}")
+
+
+def workspace(folder):
+    """The (created) private directories of an account's folder id."""
+    if not isinstance(folder, str) or not _FOLDER.fullmatch(folder):
+        raise ValueError("invalid folder")
+    ws = Workspace(folder, UPLOAD_DIR / folder, OUTPUT_DIR / folder)
+    ws.uploads.mkdir(parents=True, exist_ok=True)
+    ws.outputs.mkdir(parents=True, exist_ok=True)
+    return ws
 
 
 def resolve_age_group_option(options):
@@ -106,13 +132,83 @@ def safe_path(directory, filename):
     return target
 
 
+_CSV_DELIMITERS = ",;\t|"
+
+
+def _decode_csv_bytes(raw):
+    """Return the CSV as UTF-8 bytes, transcoding from a legacy Windows
+    encoding if the file is not UTF-8 (polars only reads UTF-8).
+
+    Arabic Excel exports are cp1256; Western ones cp1252.  Both decode almost
+    any byte string, so pick cp1256 when most of its non-ASCII output is
+    Arabic script, else cp1252, with latin-1 (never fails) as the floor.
+    """
+    try:
+        raw.decode("utf-8")
+        return raw
+    except UnicodeDecodeError:
+        pass
+    try:
+        arabic = raw.decode("cp1256")
+        non_ascii = [ch for ch in arabic if ord(ch) > 127]
+        if non_ascii and sum(
+            "؀" <= ch <= "ۿ" for ch in non_ascii
+        ) / len(non_ascii) > 0.6:
+            return arabic.encode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in ("cp1252", "latin-1"):
+        try:
+            return raw.decode(enc).encode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return raw  # unreachable: latin-1 accepts every byte
+
+
+def _sniff_delimiter(data):
+    """Pick the delimiter from the header line: the candidate that appears
+    most often (comma on a tie or when none appear)."""
+    head = data[:65536].decode("utf-8", errors="ignore").lstrip("﻿")
+    first_line = head.splitlines()[0] if head else ""
+    counts = {d: first_line.count(d) for d in _CSV_DELIMITERS}
+    best = max(counts, key=counts.get)
+    return best if counts[best] > counts[","] else ","
+
+
+class FileTooLarge(ValueError):
+    """The file is small on disk but too large once opened."""
+
+
+# a workbook is a zip: a few MB can expand to many GB
+MAX_EXPANDED_BYTES = 5 * MAX_UPLOAD_BYTES
+
+
+def _check_expanded_size(file_location):
+    try:
+        with zipfile.ZipFile(file_location) as z:
+            expanded = sum(i.file_size for i in z.infolist())
+    except zipfile.BadZipFile:
+        return                              # legacy .xls, or the reader reports it
+    if expanded > MAX_EXPANDED_BYTES:
+        raise FileTooLarge(
+            f"This workbook is too large once opened (over {5 * MAX_UPLOAD_MB} MB).")
+
+
 def read_dataset(file_location):
     if os.path.splitext(str(file_location))[1].lower() == ".csv":
-        return pl.read_csv(
-            file_location,
-            infer_schema_length=None,
+        data = _decode_csv_bytes(Path(file_location).read_bytes())
+        kwargs = dict(
+            separator=_sniff_delimiter(data),
             truncate_ragged_lines=True,
         )
+        try:
+            return pl.read_csv(data, infer_schema_length=None, **kwargs)
+        except pl.exceptions.ComputeError:
+            # Type inference tripped on a value polars can't parse for the
+            # guessed dtype (e.g. Arabic-Indic digits "٢٥" in an int column).
+            # Read everything as text; the cleaning pipeline types columns.
+            return pl.read_csv(data, infer_schema=False, **kwargs)
+    _check_expanded_size(file_location)
     return pl.read_excel(file_location, infer_schema_length=None)
 
 
@@ -130,8 +226,69 @@ class OutputWriteError(RuntimeError):
     """Raised when the cleaned frame / side files could not be written."""
 
 
-def clean_file_to_outputs(file_location, options=None):
-    """Run the full pipeline for one file and write every side artifact.
+logger = logging.getLogger("data_cleaning_app")
+
+
+def _split_learning_options(options):
+    """(engine options, use learned rules?, AI mode) from a request's options."""
+    options = dict(options or {})
+    use_rules = options.pop("learned_rules", True)
+    mode = options.pop("ai_learning", learning.default_mode())
+    if not isinstance(use_rules, bool):
+        raise ValueError("learned_rules must be true or false.")
+    if mode not in learning.MODES:
+        raise ValueError(f"ai_learning must be one of {list(learning.MODES)}.")
+    vn = options.get("value_normalization")
+    if isinstance(vn, dict) and vn.get("cache_path"):
+        raise ValueError("value_normalization['cache_path'] cannot be set here.")
+    return options, use_rules, mode
+
+
+def _record_failure(rule_ids, reason):
+    try:
+        rule_store.record_failure(rule_ids, reason)
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail a clean
+        logger.exception("could not record a rule failure")
+
+
+def _clean_with_rules(df, options, use_rules):
+    """clean_dataset with the rule library.  If the pipeline's self-check fails
+    only when learned rules are on, clean without them and count it against
+    those rules - a learned rule can never make a file uncleanable."""
+    rules = []
+    if use_rules:
+        try:
+            rules = rule_store.active_rules()
+        except Exception:  # noqa: BLE001 - the library must not block cleaning
+            logger.exception("rule library unavailable; cleaning without it")
+    opts = {**options, "learned_rules": rules, "detect_unknown_issues": True}
+    try:
+        result = clean_dataset(df, opts)
+    except PipelineError as exc:
+        if not rules:
+            raise
+        result = clean_dataset(df, {**opts, "learned_rules": []})
+        _, probe, _, _ = clean_dataset(df, {**opts, "strict_validation": False})
+        hit = sorted({a["rule_id"] for a in probe["learned_rules"]["applied"]})
+        _record_failure(hit, str(exc)[:500])
+        result[1]["learned_rules"]["rolled_back"] = hit
+    broken = [f["rule_id"] for f in result[1]["learned_rules"]["failures"]]
+    if broken:
+        _record_failure(broken, "raised while applying")
+    return result
+
+
+def _queue_unknown(report):
+    try:
+        return rule_store.submit_issues(report["unknown_issues"])
+    except Exception:  # noqa: BLE001
+        logger.exception("could not queue issues for learning")
+        return 0
+
+
+def clean_file_to_outputs(file_location, options=None, output_dir=None):
+    """Run the full pipeline for one file and write every side artifact to
+    ``output_dir`` (an account's private directory; ``OUTPUT_DIR`` by default).
 
     Returns the payload the ``/clean`` route responds with (without the leading
     ``"success": True``).  Propagates:
@@ -143,17 +300,37 @@ def clean_file_to_outputs(file_location, options=None):
 
     Callers (HTTP route, Celery task) translate these as they see fit.
     """
+    output_dir = Path(output_dir or OUTPUT_DIR)
     file_location = Path(file_location)
     extension = file_location.suffix.lower()
     stem = file_location.stem
 
+    options, use_rules, mode = _split_learning_options(options)
+    options = resolve_age_group_option(options)
     df = read_dataset(file_location)
 
-    options = resolve_age_group_option(options)
     ruleset_name, preset_options = detect_ruleset(df)
     effective_options = merge_options(preset_options, options)
 
-    cleaned_df, report, audit_df, changes_df = clean_dataset(df, effective_options)
+    cleaned_df, report, audit_df, changes_df = _clean_with_rules(
+        df, effective_options, use_rules)
+    unknown = len(report["unknown_issues"])
+    new_issues = _queue_unknown(report) if mode != "off" else 0
+    if new_issues and mode == "inline":
+        outcomes = learning.process_open_issues()
+        if use_rules and any(o["status"] == "active" for o in outcomes):
+            cleaned_df, report, audit_df, changes_df = _clean_with_rules(
+                df, effective_options, use_rules)
+    applied = report["learned_rules"]["applied"]
+    try:
+        rule_store.record_run(file_location.name, applied, unknown, new_issues)
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail a clean
+        logger.exception("could not record the run")
+    report["learning"] = {
+        "mode": mode, "rules_applied": len(applied),
+        "cells_changed_by_rules": sum(a["cells"] for a in applied),
+        "unknown_issues": unknown, "queued_for_ai": new_issues,
+    }
     report["ruleset"] = ruleset_name
 
     output_filename = "cleaned_" + file_location.name
@@ -169,17 +346,17 @@ def clean_file_to_outputs(file_location, options=None):
 
     try:
         if extension == ".csv":
-            cleaned_df.write_csv(OUTPUT_DIR / output_filename)
+            cleaned_df.write_csv(output_dir / output_filename)
         else:
-            cleaned_df.write_excel(OUTPUT_DIR / output_filename)
+            cleaned_df.write_excel(output_dir / output_filename)
         # The audit copy (every removed row + the reason) and the change log are
         # always CSV so they can be diffed / re-loaded easily; the full
         # machine-readable report (change log + self-check + schema validation)
         # goes to JSON.
-        audit_df.write_csv(OUTPUT_DIR / audit_filename)
-        changelog_df.write_csv(OUTPUT_DIR / changelog_filename)
-        changes_df.write_csv(OUTPUT_DIR / changes_filename)
-        (OUTPUT_DIR / report_filename).write_text(
+        audit_df.write_csv(output_dir / audit_filename)
+        changelog_df.write_csv(output_dir / changelog_filename)
+        changes_df.write_csv(output_dir / changes_filename)
+        (output_dir / report_filename).write_text(
             json.dumps(report, indent=2, default=str), encoding="utf-8"
         )
     except Exception as exc:  # noqa: BLE001 - re-raised as a typed error
@@ -194,6 +371,7 @@ def clean_file_to_outputs(file_location, options=None):
         "report": report,
         "validation": report.get("validation"),
         "schema_validation": report.get("schema_validation"),
+        "learning": report["learning"],
         "preview": cleaned_df.head(10).to_dicts(),
     }
 
@@ -221,6 +399,7 @@ def summarize_result(source_name, result):
         "rows_removed": report.get("rows_removed"),
         "missing_values_fixed": report.get("missing_values_fixed"),
         "flagged_rows": report.get("flagged_rows"),
+        "learning": report.get("learning"),
         "self_check_passed": (report.get("self_check") or {}).get("passed"),
         "schema_validation": (
             {

@@ -14,6 +14,11 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import os, tempfile  # noqa: E401 - isolate from the real rule library / AI
+
+os.environ["AI_LEARNING"] = "off"
+os.environ["RULES_DB"] = os.path.join(tempfile.mkdtemp(), "rules.db")
+
 from app.etl.clean import clean_dataset
 from app.etl.normalize import (
     MappingCache,

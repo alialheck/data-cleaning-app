@@ -25,6 +25,15 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project/ on path
 
+import os, tempfile  # noqa: E401 - isolate from the real rule library / AI
+
+os.environ["AI_LEARNING"] = "off"
+os.environ["RULES_DB"] = os.path.join(tempfile.mkdtemp(), "rules.db")
+os.environ["UPLOAD_DIR"] = tempfile.mkdtemp()      # never the real files
+os.environ["OUTPUT_DIR"] = tempfile.mkdtemp()
+os.environ["AUTH_DB"] = os.path.join(tempfile.mkdtemp(), "auth.db")
+os.environ.update(ADMIN_USERNAME="boss", ADMIN_PASSWORD="123456789")
+
 import main
 from app.etl.clean import clean_dataset, infer_column_roles, DEFAULT_OPTIONS
 
@@ -32,8 +41,8 @@ _NUMERIC = (
     pl.Int8, pl.Int16, pl.Int32, pl.Int64,
     pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Float32, pl.Float64,
 )
-UPLOADS = main.UPLOAD_DIR
-OUTPUT = main.OUTPUT_DIR
+WS = main.workspace("0" * 16)
+UPLOADS, OUTPUT = WS.uploads, WS.outputs
 
 
 # --------------------------------------------------------------------------- #
@@ -83,10 +92,10 @@ def _make_dirty_cafe(rows: int = 4000) -> pl.DataFrame:
     return pl.DataFrame(out)
 
 
-async def _upload_df(name: str, df: pl.DataFrame):
+def _upload_df(name: str, df: pl.DataFrame):
     from fastapi import UploadFile
     uf = UploadFile(filename=name, file=io.BytesIO(df.write_csv().encode()))
-    return await main.upload_file(uf)
+    return main.upload_file(uf, WS)
 
 
 # --------------------------------------------------------------------------- #
@@ -155,32 +164,31 @@ def check_route_round_trip():
     stem = "e2e_cafe"
     _cleanup(stem)
     try:
-        up = _run(_upload_df(f"{stem}.csv", _make_dirty_cafe(2000)))
+        up = _upload_df(f"{stem}.csv", _make_dirty_cafe(2000))
         assert up["success"] and up["rows"] == 2002
 
-        # profile: exercise the same logic the /profile route runs, plus prove
-        # the template compiles + renders (a bare Request can't drive Starlette's
-        # template cache outside an ASGI server, so we render Jinja directly).
-        from app.etl.profile import profile_dataset
-        from app.etl.rulesets import detect_ruleset
-        raw = main.read_dataset(UPLOADS / f"{stem}.csv")
-        _name, preset_opts = detect_ruleset(raw)
-        prof = profile_dataset(raw, preset_opts)
+        # profile: the JSON the page loads, plus proof that the workflow page
+        # compiles + renders (a bare Request can't drive Starlette's template
+        # cache outside an ASGI server, so we render Jinja directly).
+        import json
+        prof = main.profile_data(f"{stem}.csv", WS)
+        json.dumps(prof)                       # must be plain JSON
         assert prof["role_summary"] and prof["columns_info"]
-        tmpl = main.templates.get_template("profile.html")
-        html = tmpl.render(request=None, filename=f"{stem}.csv", profile=prof)
-        assert ("role-pill" in html and "categorical" in html
+        tmpl = main.templates.get_template("user.html")
+        html = tmpl.render(request=None, filename=f"{stem}.csv")
+        assert (f'"{stem}.csv"' in html and "role-pill" in html
                 and "Clean dataset" in html and "opt-fuzz" in html
                 and len(html) > 4000)
+        assert "initial = null" in tmpl.render(request=None)
 
-        res = _run(main.clean_file(f"{stem}.csv", None))
+        res = _run(main.clean_file(f"{stem}.csv", None, WS))
         assert res["success"]
         for key in ("filename", "audit_filename", "changelog_filename",
                     "changes_filename", "report_filename"):
             assert (OUTPUT / res[key]).is_file(), res[key]
         assert res["report"]["self_check"]["passed"] is True
 
-        dl = _run(main.download_file(res["filename"]))
+        dl = _run(main.download_file(res["filename"], WS))
         assert Path(dl.path).is_file()
 
         cl = pl.read_csv(OUTPUT / res["filename"], infer_schema_length=None,
@@ -338,7 +346,7 @@ def check_clean_batch():
     names = [f"cb_e2e_{i}.csv" for i in range(4)]
     frames = [_make_dirty_cafe(1200) for _ in names]
     try:
-        res = _run(main.clean_batch(
+        res = _run(main.clean_batch(ws=WS,
             files=[_upload(n, f) for n, f in zip(names, frames)], options=None
         ))
         assert res["total"] == 4 and res["succeeded"] == 4 and res["failed"] == 0
@@ -356,7 +364,7 @@ def check_clean_batch():
         assert len(seen_outputs) == 4 * 5              # 5 artifacts x 4 files, all distinct
 
         # every file fails cleanly (bad option) -> still HTTP 200, all reported
-        bad = _run(main.clean_batch(
+        bad = _run(main.clean_batch(ws=WS,
             files=[_upload(n, f) for n, f in zip(names, frames)],
             options='{"nonexistent_option": 1}',
         ))
@@ -373,12 +381,12 @@ def check_clean_batch():
                 return exc.status_code == 400
             return False
 
-        assert _expect_400(main.clean_batch(files=[_upload("x.txt", frames[0])], options=None))
-        assert _expect_400(main.clean_batch(
+        assert _expect_400(main.clean_batch(ws=WS, files=[_upload("x.txt", frames[0])], options=None))
+        assert _expect_400(main.clean_batch(ws=WS,
             files=[_upload("dup.csv", frames[0]), _upload("dup.csv", frames[1])], options=None
         ))
         over = [_upload(f"many_{i}.csv", frames[0]) for i in range(main.BATCH_MAX_FILES + 1)]
-        assert _expect_400(main.clean_batch(files=over, options=None))
+        assert _expect_400(main.clean_batch(ws=WS, files=over, options=None))
         print("  OK  /clean-batch: N files cleaned concurrently in one response, "
               "per-file failures + input validation")
     finally:
@@ -526,14 +534,17 @@ def check_age_grouping():
     # via the HTTP layer
     from fastapi.testclient import TestClient
     tc = TestClient(main.app)
+    main.auth.sync_admin()
+    assert tc.post("/api/auth/login", json={
+        "username": "boss", "password": "123456789"}).status_code == 200
     g = tc.get("/groups").json()
     assert g["reference_file"] and "30-49" in {r["label"] for r in g["ranges"]}
     stem = "e2e_ages"
     _cleanup(stem)
     try:
-        _run(_upload_df(f"{stem}.csv", pl.DataFrame({
+        (_upload_df(f"{stem}.csv", pl.DataFrame({
             "id": list(range(30)), "age": [10 + i for i in range(30)]})))
-        res = _run(main.clean_file(f"{stem}.csv", {"age_grouping": True}))
+        res = _run(main.clean_file(f"{stem}.csv", {"age_grouping": True}, WS))
         ag = res["report"]["age_group"]
         assert res["success"] and ag["matched_rows"] == 30 and ag["unmatched_rows"] == 0
         cl = pl.read_csv(OUTPUT / res["filename"], infer_schema_length=None)
@@ -600,11 +611,11 @@ def check_gender_classification():
     stem = "e2e_gender"
     _cleanup(stem)
     try:
-        _run(_upload_df(f"{stem}.csv", pl.DataFrame({
+        (_upload_df(f"{stem}.csv", pl.DataFrame({
             "id": list(range(6)),
             "sex": ["M", "F", "Male", "Female", "f", "m"],
             "age": [40, 30, 10, 16, 25, 8]})))
-        res = _run(main.clean_file(f"{stem}.csv", {"classify_gender": True}))
+        res = _run(main.clean_file(f"{stem}.csv", {"classify_gender": True}, WS))
         assert res["success"]
         gg = res["report"]["age_gender_group"]
         assert gg["gender_source"] == "sex"
@@ -653,10 +664,10 @@ def check_strict_abort():
 
         # the HTTP layer turns it into a structured 500 body
         import main
-        p = main.UPLOAD_DIR / "_strict_abort.csv"
+        p = UPLOADS / "_strict_abort.csv"
         p.write_text("a,b\n1,x\n2,y\n3,z\n")
         try:
-            main._clean_one_http(p, None)
+            main._clean_one_http(p, None, OUTPUT)
             assert False, "expected HTTPException"
         except main.HTTPException as ex:
             assert ex.status_code == 500

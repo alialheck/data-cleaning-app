@@ -20,6 +20,9 @@ uploads/*
 !uploads/.gitkeep
 data/output/*
 !data/output/.gitkeep
+data/rules/
+data/auth/
+data/tls/
 project/control/*
 !project/control/.gitkeep
 

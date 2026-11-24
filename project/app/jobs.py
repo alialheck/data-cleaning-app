@@ -8,9 +8,12 @@ if a worker dies.
 
 Keys (Redis db 2 by default; every key gets a TTL):
 
-    job:{id}         hash   id, status, created_at, updated_at, total, options
+    job:{id}         hash   id, owner, status, created_at, updated_at, total, options
     job:{id}:files   hash   {source_filename: json blob}   one entry per file
-    jobs             zset   {id: created_timestamp}         index for list / sweep
+    jobs             zset   {id: created_timestamp}         index for the sweep
+    jobs:{owner}     zset   {id: created_timestamp}         one account's jobs
+
+``owner`` is the account's private folder id: a job is only visible to it.
 
 Per-file blob::
 
@@ -61,6 +64,10 @@ def _job_key(job_id):
     return f"job:{job_id}"
 
 
+def _owner_key(owner):
+    return f"jobs:{owner}"
+
+
 def _files_key(job_id):
     return f"job:{job_id}:files"
 
@@ -72,8 +79,8 @@ def _new_file_blob(name):
     }
 
 
-def create_job(source_filenames, options=None):
-    """Register a job over ``source_filenames``; return its id."""
+def create_job(owner, source_filenames, options=None):
+    """Register ``owner``'s job over ``source_filenames``; return its id."""
     r = get_client()
     job_id = uuid.uuid4().hex
     now = time.time()
@@ -82,6 +89,7 @@ def create_job(source_filenames, options=None):
     pipe = r.pipeline()
     pipe.hset(key, mapping={
         "id": job_id,
+        "owner": owner,
         "status": "pending",
         "created_at": now,
         "updated_at": now,
@@ -93,6 +101,9 @@ def create_job(source_filenames, options=None):
             name: json.dumps(_new_file_blob(name)) for name in source_filenames
         })
     pipe.zadd("jobs", {job_id: now})
+    pipe.zadd(_owner_key(owner), {job_id: now})
+    pipe.zremrangebyscore(_owner_key(owner), 0, now - JOB_TTL_SECONDS)
+    pipe.expire(_owner_key(owner), JOB_TTL_SECONDS)
     pipe.expire(key, JOB_TTL_SECONDS)
     pipe.expire(files_key, JOB_TTL_SECONDS)
     pipe.execute()
@@ -153,11 +164,12 @@ def mark_file_failed(job_id, name, error):
     _write_file(job_id, name, status="failed", error=str(error)[:2000])
 
 
-def get_job(job_id):
-    """Full job view with a freshly-derived status, or ``None`` if unknown."""
+def get_job(owner, job_id):
+    """Full view of ``owner``'s job with a freshly-derived status, or ``None``
+    if it is unknown or someone else's."""
     r = get_client()
     job = r.hgetall(_job_key(job_id))
-    if not job:
+    if not job or job.get("owner") != owner:
         return None
 
     files = sorted(_iter_file_blobs(r, job_id), key=lambda b: b["name"])
@@ -190,13 +202,13 @@ def get_job(job_id):
     }
 
 
-def list_jobs(limit=50):
-    """Most-recent jobs first: id + status + counts (no per-file detail)."""
+def list_jobs(owner, limit=50):
+    """``owner``'s most-recent jobs first: id + status + counts (no per-file detail)."""
     r = get_client()
-    ids = r.zrevrange("jobs", 0, max(0, limit - 1))
+    ids = r.zrevrange(_owner_key(owner), 0, max(0, limit - 1))
     out = []
     for job_id in ids:
-        job = get_job(job_id)
+        job = get_job(owner, job_id)
         if job:
             out.append({
                 k: job[k] for k in
