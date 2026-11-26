@@ -20,8 +20,7 @@ Only steps 2-5 are deterministic.  Nothing is auto-merged unless it lands in the
 HIGH band or a verifier confirms a MEDIUM group.  Every change is written to an
 audit log and the originals stay recoverable from the returned ``mapping``.
 
-Optional accelerators, used only if importable (all have pure-Python fallbacks):
-``rapidfuzz`` (scorers), ``unidecode`` (transliteration), ``pycountry``
+Optional, used only if importable: ``unidecode`` (transliteration), ``pycountry``
 (country / currency / language reference).
 """
 
@@ -32,7 +31,7 @@ import re
 import unicodedata
 from collections import defaultdict
 
-from app.etl.fuzzy import _UnionFind, _ascii_lower, jaro_winkler, levenshtein
+from app.etl.fuzzy import _UnionFind, jaro_winkler, levenshtein, phonetic_key, soundex
 
 # --------------------------------------------------------------------------- #
 # optional accelerators
@@ -41,11 +40,6 @@ try:                                   # transliteration (Arabic/CJK/... -> ASCI
     from unidecode import unidecode as _unidecode
 except Exception:                      # pragma: no cover
     _unidecode = None
-
-try:
-    from rapidfuzz import fuzz as _rf_fuzz
-except Exception:                      # pragma: no cover
-    _rf_fuzz = None
 
 try:
     import pycountry as _pycountry
@@ -135,18 +129,24 @@ def latinize(value):
 
 
 # --------------------------------------------------------------------------- #
-# Step 3 - similarity scorers (rapidfuzz if present, else pure-Python)
+# Step 3 - similarity scorers
 # --------------------------------------------------------------------------- #
 def _lcs_len(a, b):
-    if not a or not b:
+    """Longest common subsequence, bit-parallel (Hyyro): exact, and an order of
+    magnitude faster than the table for words."""
+    if len(a) > len(b):
+        a, b = b, a
+    if not a:
         return 0
-    prev = [0] * (len(b) + 1)
-    for ca in a:
-        cur = [0]
-        for j, cb in enumerate(b, 1):
-            cur.append(prev[j - 1] + 1 if ca == cb else max(prev[j], cur[-1]))
-        prev = cur
-    return prev[-1]
+    where = {}
+    for i, ch in enumerate(a):
+        where[ch] = where.get(ch, 0) | (1 << i)
+    full = (1 << len(a)) - 1
+    v = full
+    for ch in b:
+        u = v & where.get(ch, 0)
+        v = ((v + u) | (v - u)) & full
+    return len(a) - v.bit_count()
 
 
 def _ratio(a, b):
@@ -203,24 +203,70 @@ def _wratio(a, b):
     return max(base, tsr, tser, partial)
 
 
-class _Scorers:
-    if _rf_fuzz is not None:            # pragma: no cover - env dependent
-        ratio = staticmethod(_rf_fuzz.ratio)
-        token_sort = staticmethod(_rf_fuzz.token_sort_ratio)
-        token_set = staticmethod(_rf_fuzz.token_set_ratio)
-        partial = staticmethod(_rf_fuzz.partial_ratio)
-        wratio = staticmethod(_rf_fuzz.WRatio)
-    else:
-        ratio = staticmethod(_ratio)
-        token_sort = staticmethod(_token_sort_ratio)
-        token_set = staticmethod(_token_set_ratio)
-        partial = staticmethod(_partial_ratio)
-        wratio = staticmethod(_wratio)
+def _best_score(a, b):
+    return max(_wratio(a, b), _token_set_ratio(a, b), _token_sort_ratio(a, b),
+               100.0 * jaro_winkler(a, b))
 
-    @classmethod
-    def best(cls, a, b):
-        return max(cls.wratio(a, b), cls.token_set(a, b), cls.token_sort(a, b),
-                   100.0 * jaro_winkler(a, b))
+
+_LETTER_BIT = {}                 # ("a", 2) -> a bit: the third "a" of a word
+
+
+def _letters(text):
+    """The multiset of characters as one integer, so that what two texts have in
+    common is a single ``&``."""
+    seen, bits = {}, 0
+    for ch in text:
+        n = seen.get(ch, 0)
+        seen[ch] = n + 1
+        bits |= 1 << _LETTER_BIT.setdefault((ch, n), len(_LETTER_BIT) % 4096)
+    return bits
+
+
+def _score_ceiling(a, bits_a, words_a, b, bits_b, words_b):
+    """A value :func:`_best_score` cannot exceed - much cheaper to compute."""
+    la, lb = len(a), len(b)
+    if not la or not lb:
+        return 0.0
+    if not words_a.isdisjoint(words_b):
+        return 100.0                                  # token_set can be anything
+    common = (bits_a & bits_b).bit_count()
+    short, long = (la, lb) if la < lb else (lb, la)
+    share = short / long
+    partial = 100.0 * min(common / short, 1.0) * (.4 if share < .4 else .75 if share < .8 else .6)
+    jaro = min((common / la + common / lb + 1) / 3, 1.0) if common else 0.0
+    prefix = 0
+    for x, y in zip(a[:4], b[:4]):
+        if x != y:
+            break
+        prefix += 1
+    return max(min(200.0 * common / (la + lb), 100.0), partial,
+               100.0 * (jaro + .1 * prefix * (1 - jaro)))
+
+
+# up to this many different values, every pair is compared; above it, only values
+# that share a beginning or sound alike
+_ALL_PAIRS = 700
+
+
+def _pairs(prototypes, lat, nk):
+    """Index pairs worth comparing, in a fixed order."""
+    n = len(prototypes)
+    if n <= _ALL_PAIRS:
+        for i in range(n):
+            for j in range(i + 1, n):
+                yield i, j
+        return
+    blocks = defaultdict(list)
+    for i, p in enumerate(prototypes):
+        text = (lat[p] or nk[p]).replace(" ", "")
+        keys = {("start", text[:3]), ("sound", soundex(text)), ("bones", phonetic_key(text)[:4]),
+                ("sorted", " ".join(sorted(nk[p].split()))[:5]), ("acronym", _acronym(nk[p]) or text)}
+        for key in keys:
+            if key[1]:
+                blocks[key].append(i)
+    found = {(i, j) for members in blocks.values() if len(members) <= _ALL_PAIRS // 2
+             for x, i in enumerate(members) for j in members[x + 1:]}
+    yield from sorted(found)
 
 
 # --------------------------------------------------------------------------- #
@@ -493,15 +539,67 @@ def _is_abbrev_of(short_key, long_key, aggressive=False):
     if all(c in it for c in s) and len(s) / len(l) >= (0.25 if aggressive else 0.4):
         if s == cons_l or cons_l.startswith(s):
             return True
-    if aggressive:
-        # "lb"/"lbn" -> "lebanon" : a prefix of the consonant skeleton
-        return len(s) >= 2 and (cons_l.startswith(s) or s.startswith(cons_l[:len(s)]))
-    return False
+    # "lb"/"lbn" -> "lebanon" : a prefix of the consonant skeleton
+    return aggressive and cons_l.startswith(s)
 
 
 # --------------------------------------------------------------------------- #
 # safety
 # --------------------------------------------------------------------------- #
+_ARABIC_FORMS = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي", "ؤ": "و", "ئ": "ي"})
+
+
+def _spelling(nk):
+    """An Arabic key without the article and with one form of each letter."""
+    word = nk.translate(_ARABIC_FORMS)
+    return word[2:] if word.startswith("ال") and len(word) > 4 else word
+
+
+def _is_variant(a, lat_a, count_a, b, lat_b, count_b):
+    """Is this *clearly* the same word written differently?  Similar is not
+    enough: "Maroun" and "Yaroun" are two villages.
+
+    ``a`` / ``b`` are normalized keys, ``lat_*`` their latin forms.  Accepted:
+    Arabic spelling forms; the same consonants in the same order ("Bayrut" /
+    "Beyrouth", also across scripts); one typo in a word of five letters or more,
+    unless both spellings are common.
+    """
+    words_a, words_b = a.split(), b.split()
+    if len(words_a) > 1 and len(words_a) == len(words_b):
+        latin_a, latin_b = lat_a.split(), lat_b.split()
+        if len(latin_a) != len(words_a) or len(latin_b) != len(words_b):
+            latin_a, latin_b = words_a, words_b
+        return all(x == y or _is_variant(x, lx, count_a, y, ly, count_b)
+                   for x, lx, y, ly in zip(words_a, latin_a, words_b, latin_b))
+    a, b = a.replace(" ", ""), b.replace(" ", "")
+    if a == b or _spelling(a) == _spelling(b):
+        return True
+    arabic = [bool(re.search("[\u0600-\u06ff]", x)) for x in (a, b)]
+    la, lb = (lat_a or a).replace(" ", ""), (lat_b or b).replace(" ", "")
+    bones = [phonetic_key(x.replace("w", "") if arabic[0] != arabic[1] else x) for x in (la, lb)]
+    if bones[0] == bones[1] and len(bones[0]) >= 3:
+        return True
+    if arabic[0] != arabic[1] or a[:1] != b[:1] or any(c.isdigit() for c in a + b):
+        return False
+    if min(count_a, count_b) >= 5 and min(count_a, count_b) * 3 > max(count_a, count_b):
+        return False                       # two established spellings: two things
+    if min(len(a), len(b)) >= 5 and levenshtein(a, b) <= 1:
+        swapped = [x for x in zip(a, b) if x[0] != x[1]] if len(a) == len(b) else []
+        # one consonant for another makes a different word ("Ansar" / "Anjar")
+        # more often than a typo, unless the word is long
+        return (len(a) >= 8 or all(x in "aeiouy" and y in "aeiouy" for x, y in swapped))
+    return (min(len(a), len(b)) >= 6 and min(map(len, bones)) >= 4
+            and not any(arabic) and levenshtein(*bones) <= 1 and levenshtein(a, b) <= 3)
+
+
+def _may_abbreviate(short, short_key, column_type):
+    """Where no reference list confirms it, a short form must look like one."""
+    return (column_type in ("country", "nationality", "currency", "language", "gender")
+            or (len(short_key) <= 4 and (str(short).rstrip().endswith(".") or str(short).isupper()
+                                         or not re.search("[aeiou]", short_key)
+                                         and short_key.isascii())))
+
+
 def _specificity_conflict(nk_a, tokens_a, nk_b, tokens_b):
     """True when one value clearly names a MORE SPECIFIC thing than the other,
     so they must not be merged automatically.
@@ -574,7 +672,7 @@ def _pick_canonical(members, counts, *, ref_form=None, verifier_form=None,
     central = {}
     for v in members:
         peers = [o for o in full if o != v] or [o for o in members if o != v]
-        central[v] = (sum(_Scorers.ratio(keys[v], keys[o]) for o in peers)
+        central[v] = (sum(_ratio(keys[v], keys[o]) for o in peers)
                       / (len(peers) or 1))
     peak = max(central.values()) or 1.0
     blended = {
@@ -607,6 +705,32 @@ def _pick_canonical(members, counts, *, ref_form=None, verifier_form=None,
         )
 
     return sorted(members, key=key)[0]
+
+
+def _stars(members, counts, same, near, resolved, verifier_form):
+    """Split a chain of look-alikes (A ~ B ~ C ~ D) into groups whose members are
+    all similar to the group's own canonical value - not merely to each other's
+    neighbours."""
+    left = sorted(members, key=lambda v: (-counts.get(v, 0), -len(str(v)), str(v)))
+    whole = len(left) <= 40
+    while left:
+        known = next((v for v in left if resolved.get(v)), None)
+        if verifier_form in left:
+            centre = verifier_form
+        elif known is not None:
+            centre = known
+        else:
+            centre = _pick_canonical(left, counts) if whole else left[0]
+        core = {v for v in left if same.find(v) == same.find(centre)}
+        reach = set().union(*(near[v] for v in core)) | core
+        roots = {same.find(v) for v in reach}
+        star = [v for v in left if same.find(v) in roots
+                # two different known entities never share a group
+                and not (resolved.get(v) and resolved.get(centre)
+                         and resolved[v] != resolved[centre])]
+        yield star
+        taken = set(star)
+        left = [v for v in left if v not in taken]
 
 
 # --------------------------------------------------------------------------- #
@@ -668,8 +792,8 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
                   ``"high"``   (default) only deterministically-sure groups
                                (exact / reference / confirmed abbreviation) and
                                verifier-confirmed groups;
-                  ``"medium"`` / ``"all"`` also auto-rewrite the fuzzy /
-                               transliteration matches the system found - so
+                  ``"medium"`` / ``"all"`` also auto-rewrite clear spelling and
+                               transliteration variants (see _is_variant) - so
                                "Leb" and "لبنان" fold into "Lebanon"
                                everywhere - EXCEPT any group a verifier
                                explicitly rejected or that trips a safety rule
@@ -693,10 +817,10 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
     # requests / race across the /clean-batch threads)
     policy = dict(COLUMN_TYPES.get(column_type, COLUMN_TYPES["generic"]))
     if aggressive and column_type not in ("person_name",):
-        # "fuzz=true": collapse every fuzzy look-alike in the column to one
-        # canonical word.  Low bar, prefix-abbreviations allowed, cross-script
-        # on.  Only person_name stays conservative, and the specificity guard
-        # ("Lebanon" vs "Lebanon River") still holds.
+        # "fuzz=true": look at more candidates (abbreviations, other scripts).
+        # A candidate is merged only if it is clearly a spelling variant of the
+        # group's canonical value (_is_variant, _stars); the rest is left for
+        # review.  person_name stays conservative.
         policy = {**policy, "threshold": 78, "high_gap": 2,
                   "abbrev": True, "translit": True, "conservative": False}
     if thresholds and column_type in thresholds:
@@ -742,93 +866,115 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
             resolved[p] = ref.resolve(column_type, nk[p], lat[p])
 
     # ---- steps 3-5: candidate edges between prototypes ---------------- #
-    for i in range(len(prototypes)):
-        for j in range(i + 1, len(prototypes)):
-            a, b = prototypes[i], prototypes[j]
-            if uf.find(a) == uf.find(b):
-                continue
-            unsafe = _token_superset_flag(toks[a], toks[b])
+    numbers = {p: re.findall(r"\d+", nk[p]) for p in prototypes}
+    letters = {p: (_letters(nk[p]), frozenset(toks[p])) for p in prototypes}
+    latin = {p: lat[p] or nk[p] for p in prototypes}
+    latin_letters = ({p: (_letters(latin[p]), frozenset(_tokens(latin[p]))) for p in prototypes}
+                     if policy["translit"] else {})
+    floor = min(policy["threshold"], 70 if policy["translit"] else 101)
+    for i, j in _pairs(prototypes, lat, nk):
+        # (also when a chain already connects them: whether they belong together
+        # is decided by their own similarity, see _stars)
+        a, b = prototypes[i], prototypes[j]
+        if numbers[a] != numbers[b]:
+            continue                    # "Zone 1" and "Zone 2" are never one thing
+        ceiling = _score_ceiling(nk[a], *letters[a], nk[b], *letters[b])
+        if ceiling < floor and policy["translit"]:
+            ceiling = _score_ceiling(latin[a], *latin_letters[a], latin[b], *latin_letters[b])
+        if (ceiling < floor and lat[a] != lat[b]
+                and not (resolved.get(a) and resolved.get(a) == resolved.get(b))
+                and not (policy["abbrev"] and (
+                    _is_abbrev_of(nk[a], nk[b], aggressive)
+                    or _is_abbrev_of(nk[b], nk[a], aggressive)))):
+            continue                # nothing below could connect these two
+        unsafe = _token_superset_flag(toks[a], toks[b])
 
-            # reference: authoritative in BOTH directions
-            ra, rb = resolved.get(a), resolved.get(b)
-            if ra and rb and ra == rb:
-                # same canonical -> a real match, overrides the look-alike guard
-                # ("USA" vs "United States")
-                lvl = _MEDIUM if policy["conservative"] else _HIGH
-                _connect(a, b, lvl, "reference",
-                         100.0, f"both resolve to {ra!r} in the {column_type} reference")
-                continue
-            if ra and rb and ra != rb:
-                # both known, different entities -> NEVER merge, whatever the
-                # spelling similarity ("Male" vs "Female", "USD" vs "EUR",
-                # "Lebanon" vs "Syria").  Skip every other check for this pair.
-                continue
+        # reference: authoritative in BOTH directions
+        ra, rb = resolved.get(a), resolved.get(b)
+        if ra and rb and ra == rb:
+            # same canonical -> a real match, overrides the look-alike guard
+            # ("USA" vs "United States")
+            lvl = _MEDIUM if policy["conservative"] else _HIGH
+            _connect(a, b, lvl, "reference",
+                     100.0, f"both resolve to {ra!r} in the {column_type} reference")
+            continue
+        if ra and rb and ra != rb:
+            # both known, different entities -> NEVER merge, whatever the
+            # spelling similarity ("Male" vs "Female", "USD" vs "EUR",
+            # "Lebanon" vs "Syria").  Skip every other check for this pair.
+            continue
 
-            # exact after latinization -> transliteration / accents
-            if policy["translit"] and lat[a] and lat[a] == lat[b]:
-                _connect(a, b, _LOW if unsafe else _HIGH, "transliteration_exact",
-                         100.0, "identical once transliterated to Latin")
-                continue
+        # exact after latinization -> transliteration / accents
+        if policy["translit"] and lat[a] and lat[a] == lat[b]:
+            _connect(a, b, _LOW if unsafe else _HIGH, "transliteration_exact",
+                     100.0, "identical once transliterated to Latin")
+            continue
 
-            # abbreviation
-            if policy["abbrev"] and (_is_abbrev_of(nk[a], nk[b], aggressive)
-                                     or _is_abbrev_of(nk[b], nk[a], aggressive)):
-                short, long = (a, b) if len(nk[a]) < len(nk[b]) else (b, a)
-                confirmed = bool(resolved.get(long)) or ref.is_canonical(
-                    column_type, long if isinstance(long, str) else "")
+        # abbreviation
+        if policy["abbrev"] and (_is_abbrev_of(nk[a], nk[b], aggressive)
+                                 or _is_abbrev_of(nk[b], nk[a], aggressive)):
+            short, long = (a, b) if len(nk[a]) < len(nk[b]) else (b, a)
+            confirmed = bool(resolved.get(long)) or ref.is_canonical(
+                column_type, long if isinstance(long, str) else "")
+            # (otherwise it is just a shorter word: judged by its spelling below)
+            if not aggressive or confirmed or _may_abbreviate(short, nk[short], column_type):
                 lvl = _HIGH if (confirmed and not unsafe) else _MEDIUM
                 _connect(a, b, _LOW if unsafe else lvl, "abbreviation",
                          90.0, f"{nk[short]!r} abbreviates {nk[long]!r}")
                 continue
 
-            # fuzzy: same script, and (for translit types) across scripts too
-            score = _Scorers.best(nk[a], nk[b])
-            cross = 0.0
-            if policy["translit"]:
-                la, lb = lat[a] or nk[a], lat[b] or nk[b]
-                if la and lb and la != lb:
-                    cross = _Scorers.best(la, lb)
-            score = max(score, cross)
+        # fuzzy: same script, and (for translit types) across scripts too
+        score = _best_score(nk[a], nk[b])
+        cross = 0.0
+        if policy["translit"]:
+            la, lb = lat[a] or nk[a], lat[b] or nk[b]
+            if la and lb and la != lb:
+                cross = _best_score(la, lb)
+        score = max(score, cross)
 
-            if score >= policy["threshold"]:
-                if policy["conservative"]:
-                    lvl = _LOW if (unsafe or score < 99) else _HIGH
-                elif unsafe:
-                    lvl = _LOW
-                elif score >= policy["threshold"] + policy["high_gap"]:
-                    lvl = _HIGH
-                else:
-                    lvl = _MEDIUM
-                _connect(a, b, lvl, "fuzzy", score,
-                         f"similarity {score:.0f} (threshold {policy['threshold']})")
-            elif (policy["translit"] and not unsafe and score >= 70
-                  and len(_tokens(nk[a])) == 1 and len(_tokens(nk[b])) == 1
-                  and min(len(nk[a]), len(nk[b])) >= 4):
-                # single-token, cross-script / spelling-variant reading is
-                # plausible ("Beirut" ~ "Bayrut", "لبنان" ~ "Lebanon") but too
-                # weak to auto-merge -> verifier / review.  Multi-word values
-                # stay on the strict threshold above.
-                _connect(a, b,
-                         _LOW if policy["conservative"] else _MEDIUM,
-                         "transliteration_candidate", score,
-                         "possible transliteration / spelling variant - "
-                         "needs semantic verification")
+        variant = not aggressive or policy["conservative"] or _is_variant(
+            nk[a], lat[a], counts.get(a, 0), nk[b], lat[b], counts.get(b, 0))
+        if not variant and score < 88:
+            continue                                  # not even worth a review
+        if score >= policy["threshold"]:
+            if policy["conservative"]:
+                lvl = _LOW if (unsafe or score < 99) else _HIGH
+            elif unsafe or not variant:
+                lvl = _LOW
+            elif score >= policy["threshold"] + policy["high_gap"]:
+                lvl = _HIGH
+            else:
+                lvl = _MEDIUM
+            _connect(a, b, lvl, "fuzzy", score,
+                     f"similarity {score:.0f} (threshold {policy['threshold']})")
+        elif (policy["translit"] and not unsafe and score >= 70
+              and len(_tokens(nk[a])) == 1 and len(_tokens(nk[b])) == 1
+              and min(len(nk[a]), len(nk[b])) >= 4):
+            # single-token, cross-script / spelling-variant reading is
+            # plausible ("Beirut" ~ "Bayrut", "لبنان" ~ "Lebanon") but too
+            # weak to auto-merge -> verifier / review.  Multi-word values
+            # stay on the strict threshold above.
+            _connect(a, b,
+                     _LOW if policy["conservative"] else _MEDIUM,
+                     "transliteration_candidate", score,
+                     "possible transliteration / spelling variant - "
+                     "needs semantic verification")
 
     # ---- MEDIUM groups -> verifier (or review) ----------------------- #
     med_uf = _UnionFind(distinct)
     for pair, (level, *_rest) in edge_conf.items():
         if level == _MEDIUM:
-            a, b = tuple(pair)
+            a, b = sorted(pair, key=str)
             med_uf.union(a, b)
-    med_groups = defaultdict(set)
+    by_root = defaultdict(list)
     for v in distinct:
-        if any(med_uf.find(v) == med_uf.find(o) and v != o for o in distinct):
-            med_groups[med_uf.find(v)].add(v)
+        by_root[med_uf.find(v)].append(v)
+    med_groups = {root: group for root, group in by_root.items() if len(group) > 1}
 
-    verified_canon = {}
+    verified_canon, confirmed_groups = {}, []
     review = []
     for members in med_groups.values():
-        members = sorted(members, key=lambda v: -counts.get(v, 0))
+        members = sorted(members, key=lambda v: (-counts.get(v, 0), str(v)))
         # already unified at HIGH? then skip
         roots = {uf.find(m) for m in members}
         if len(roots) == 1 and len(members) > 1:
@@ -861,6 +1007,8 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
             canon = (verdict or {}).get("canonical_value")
             for m in members[1:]:
                 uf.union(members[0], m)
+            if confirmed:
+                confirmed_groups.append(members)
             if canon:
                 verified_canon[uf.find(members[0])] = canon
         else:
@@ -874,7 +1022,7 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
 
     for pair, (level, method, score, reason) in edge_conf.items():
         if level == _LOW:
-            a, b = sorted(pair, key=lambda v: -counts.get(v, 0))
+            a, b = sorted(pair, key=lambda v: (-counts.get(v, 0), str(v)))
             review.append({"value": a, "candidates": [b],
                            "confidence": round(score / 100.0, 2),
                            "action": "review", "reason": reason})
@@ -898,9 +1046,26 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
     for v in distinct:
         comps[uf.find(v)].append(v)
 
+    # values that are the same thing beyond doubt always stay together
+    same = _UnionFind(distinct)
+    near = defaultdict(set)
+    for pair, (level, method, *_rest) in edge_conf.items():
+        if level == _LOW:
+            continue
+        a, b = sorted(pair, key=str)
+        near[a].add(b)
+        near[b].add(a)
+        if method in ("exact_normalize", "reference", "transliteration_exact"):
+            same.union(a, b)
+    for group in confirmed_groups:
+        for m in group[1:]:
+            same.union(group[0], m)
+
     mapping, confidences, audit = {}, {}, []
     high_ct = med_ct = 0
-    for root, members in comps.items():
+    stars = ((root, star) for root, members in comps.items() if len(members) > 1
+             for star in _stars(members, counts, same, near, resolved, verified_canon.get(root)))
+    for root, members in stars:
         if len(members) < 2:
             continue
         ref_form = None
@@ -919,9 +1084,6 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
                 continue
             pair = frozenset((m, canon))
             info = edge_conf.get(pair)
-            if info is None:                    # transitively merged
-                info = next((edge_conf[p] for p in edge_conf
-                            if m in p and canon in p), None)
             method = info[1] if info else "exact_normalize"
             score = (info[2] if info else 100.0) / 100.0
             level = info[0] if info else _HIGH

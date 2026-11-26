@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#ffffff" id="themeColor">
+    <title>{% block title %}Data Cleaner{% endblock %} | Amel Association</title>
+    <link rel="icon" type="image/png" href="/logo/favicon.png">
+    <link rel="preload" href="/static/fonts/plex-latin-400.woff2" as="font" type="font/woff2" crossorigin>
+    <script>
+        // before first paint, so a dark page never flashes white
+        document.documentElement.classList.add("js");
+        try { if (localStorage.getItem("theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch (e) {}
+    </script>
+    <link rel="stylesheet" href="/static/amel.css?v=5">
+</head>
+
+<body>
+
+<header class="navbar">
+    <a class="brand" href="/" aria-label="Amel Association International, Data Cleaner home">
+        <img src="/logo/logo.png" width="366" height="89" alt="Amel Association International">
+    </a>
+    {% set user = request.state.user if request else none %}
+    <div class="nav-end">
+    {% if user %}
+    <div class="profile">
+        <button class="profile-btn" id="profileBtn" type="button" aria-expanded="false" aria-controls="profileMenu">
+            <span class="avatar" aria-hidden="true">{{ user.username[0] | upper }}</span>
+            <span class="profile-name" dir="auto">{{ user.username }}</span>
+            {% if user.role == "admin" %}<span class="badge" data-badge hidden></span>{% endif %}
+        </button>
+        <div class="profile-menu" id="profileMenu" hidden>
+            <p class="profile-head"><b dir="auto">{{ user.username }}</b>{{ "Administrator" if user.role == "admin" else "User" }}</p>
+            {% if user.role == "admin" %}
+            <a class="menu-item" href="/admin">Access requests <span class="badge" data-badge hidden></span></a>
+            {% endif %}
+            <div class="theme" role="group" aria-label="Theme">
+                <button type="button" data-theme-set="light">Light</button>
+                <button type="button" data-theme-set="dark">Dark</button>
+            </div>
+            <button class="menu-item" id="signOut" type="button">Sign out</button>
+        </div>
+    </div>
+    {% else %}
+    <div class="theme" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="light">Light</button>
+        <button type="button" data-theme-set="dark">Dark</button>
+    </div>
+    {% endif %}
+    </div>
+</header>
+
+<section class="hero {% block hero_class %}{% endblock %}">
+    <div class="hero-in">
+        <div class="hero-text">
+            {% block hero %}{% endblock %}
+        </div>
+        <div class="rings" aria-hidden="true">
+            <svg class="ring ring-outer" viewBox="0 0 200 200" fill="none" stroke-width="16">
+                <defs>
+                    <linearGradient id="toneBlue" x1="0" y1="0" x2="0" y2="1"><stop class="tone-blue-soft"/><stop class="tone-blue" offset=".75"/></linearGradient>
+                    <linearGradient id="toneRed" x1="0" y1="0" x2="0" y2="1"><stop class="tone-red"/><stop class="tone-red-soft" offset="1"/></linearGradient>
+                </defs>
+                <path class="arc" stroke="url(#toneBlue)" pathLength="100" d="M100 190A90 90 0 0 1 100 10"/>
+                <path class="arc" stroke="url(#toneRed)" pathLength="100" d="M100 10A90 90 0 0 1 100 190"/>
+            </svg>
+            <svg class="ring ring-inner" viewBox="0 0 200 200" fill="none" stroke-width="16">
+                <path class="arc" stroke="url(#toneRed)" pathLength="100" d="M100 172A72 72 0 0 1 100 28"/>
+                <path class="arc" stroke="url(#toneBlue)" pathLength="100" d="M100 28A72 72 0 0 1 100 172"/>
+            </svg>
+            <svg class="heart" viewBox="0 0 100 92">
+                <path fill="url(#toneRed)" d="M50 92C18 64 0 46 0 26 0 10 12 0 26 0c11 0 20 6 24 15z"/>
+                <path fill="url(#toneBlue)" d="M50 92c32-28 50-46 50-66C100 10 88 0 74 0 63 0 54 6 50 15z"/>
+            </svg>
+        </div>
+    </div>
+</section>
+
+<main class="container">
+    {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+    <img src="/logo/mark.png" width="82" height="82" alt="" loading="lazy">
+    <span>Amel Association International</span>
+</footer>
+
+<script src="/static/gsap.min.js"></script>
+<script src="/static/amel.js?v=3"></script>
+{% block scripts %}{% endblock %}
+
+</body>
+</html>

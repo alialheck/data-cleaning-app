@@ -1,388 +1,442 @@
-<!DOCTYPE html>
-<html lang="en">
-
-<head>
-
-    <meta charset="UTF-8">
-
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-    <title>Data Cleaner</title>
-
-    <style>
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            font-family: Arial, sans-serif;
-        }
-
-        body {
-            background: #f5f7fb;
-            color: #1f2937;
-        }
-
-        .navbar {
-            height: 70px;
-            background: white;
-            border-bottom: 1px solid #e5e7eb;
-
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-
-            padding: 0 50px;
-        }
-
-        .logo {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-
-            font-size: 22px;
-            font-weight: bold;
-        }
-
-        .container {
-            max-width: 1100px;
-            margin: 50px auto;
-            padding: 0 20px;
-        }
-
-        .header h1 {
-            font-size: 32px;
-            margin-bottom: 10px;
-        }
-
-        .header p {
-            color: #6b7280;
-            margin-bottom: 35px;
-        }
-
-        .upload-box {
-            background: white;
-            border: 2px dashed #cbd5e1;
-            border-radius: 15px;
-
-            padding: 60px 30px;
-            text-align: center;
-
-            transition: 0.2s;
-        }
-
-        .upload-box:hover {
-            border-color: #2563eb;
-        }
-
-        .upload-icon {
-            font-size: 50px;
-            margin-bottom: 20px;
-        }
-
-        .upload-box h2 {
-            margin-bottom: 10px;
-        }
-
-        .upload-box p {
-            color: #6b7280;
-            margin-bottom: 25px;
-        }
-
-        .browse-btn {
-            display: inline-block;
-
-            background: #2563eb;
-            color: white;
-
-            padding: 12px 25px;
-
-            border-radius: 8px;
-
-            cursor: pointer;
-
-            font-weight: bold;
-        }
-
-        .browse-btn:hover {
-            background: #1d4ed8;
-        }
-
-        #fileInput {
-            display: none;
-        }
-
-        .privacy {
-            margin-top: 20px;
-            color: #16a34a;
-            font-size: 14px;
-        }
-
-        .result {
-            display: none;
-
-            margin-top: 30px;
-
-            background: white;
-
-            border-radius: 15px;
-
-            padding: 30px;
-
-            box-shadow: 0 3px 15px rgba(0, 0, 0, 0.05);
-        }
-
-        .stats {
-            display: flex;
-            gap: 20px;
-
-            margin-top: 20px;
-        }
-
-        .stat {
-            flex: 1;
-
-            background: #f8fafc;
-
-            padding: 20px;
-
-            border-radius: 10px;
-
-            text-align: center;
-        }
-
-        .stat h3 {
-            font-size: 25px;
-        }
-
-        .stat p {
-            color: #6b7280;
-            margin-top: 5px;
-        }
-
-        .success {
-            color: #16a34a;
-            font-weight: bold;
-        }
-
-        .error {
-            color: #dc2626;
-            font-weight: bold;
-        }
-        .profile-btn {
-            display: inline-block;
-
-            background: #2563eb;
-            color: white;
-
-            padding: 12px 22px;
-
-            border-radius: 8px;
-
-            cursor: pointer;
-
-            font-weight: bold;
-        }
-    </style>
-
-</head>
-
-
-<body>
-
-    <nav class="navbar">
-
-        <div class="logo">
-            DATA CLEANER
-        </div>
-
-
-
-    </nav>
-
-
-    <main class="container">
-
-        <div class="header">
-
-            <h1>
-                Data Cleaning & Quality Platform
-            </h1>
-
-            <p>
-                Clean, transform and validate your datasets locally.
-            </p>
-
-        </div>
-
-
-        <div class="upload-box">
-
-            <div class="upload-icon">
-                📁
-            </div>
-
-            <h2>
-                Upload your dataset
-            </h2>
-
-            <p>
-                Upload CSV or Excel files to start cleaning.
-            </p>
-
-
-            <label class="browse-btn" for="fileInput">
-
-                Browse Files
-
-            </label>
-
-
-            <input id="fileInput" type="file" accept=".csv,.xlsx,.xls">
-
-
-            <div class="privacy">
-
-                🔒 Your data is processed locally
-
-            </div>
-
-        </div>
-
-
-        <div id="result" class="result">
-
-            <h2>
-                Dataset Overview
-            </h2>
-
-            <p id="filename"></p>
-
-
-            <div class="stats">
-
-                <div class="stat">
-
-                    <h3 id="rows">
-                        0
-                    </h3>
-
-                    <p>
-                        Rows
-                    </p>
-
+{% extends "base.html" %}
+
+{% block hero %}
+<h1 data-anim="hero">Let’s get your data ready</h1>
+<p data-anim="hero">Upload a file, check it, clean it and download the result. It all happens on this page.</p>
+<p class="local" data-anim="hero">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+    Your data is processed locally
+</p>
+{% endblock %}
+
+{% macro arrow() %}<svg class="go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>{% endmacro %}
+
+{% block content %}
+<ol class="flow" id="flow">
+
+    <li class="stage" id="stage1" data-anim="rise">
+        <div class="node" aria-hidden="true"><span>1</span></div>
+        <section class="card">
+            <header class="stage-head">
+                <div>
+                    <h2 tabindex="-1">Upload your file</h2>
+                    <p class="muted" id="summary1" dir="auto">CSV or Excel</p>
                 </div>
-
-
-                <div class="stat">
-
-                    <h3 id="columns">
-                        0
-                    </h3>
-
-                    <p>
-                        Columns
-                    </p>
-
+                <button class="btn line small" id="change" type="button" hidden>Use another file</button>
+            </header>
+            <div class="stage-body" id="body1">
+                <div class="drop" id="drop">
+                    <div class="drop-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+                    </div>
+                    <p class="drop-title" id="dropTitle" aria-live="polite">Drop your file here</p>
+                    <input class="vh" id="fileInput" type="file" accept=".csv,.xlsx,.xls">
+                    <label class="btn" for="fileInput">Browse files</label>
                 </div>
-
             </div>
+            <div id="error1" role="alert"></div>
+        </section>
+    </li>
 
-        </div>
-       <div id="profileSection" style="display: none; margin-top: 20px;">
-    <a id="profileLink" href="#" class="profile-btn">
-        View Dataset Profile
-    </a>
-</div>
+    <li class="stage" id="stage2" data-anim="rise">
+        <div class="node" aria-hidden="true"><span>2</span></div>
+        <section class="card">
+            <header class="stage-head">
+                <div>
+                    <h2 tabindex="-1">Check your data</h2>
+                    <p class="muted" id="summary2" role="status">A summary of your file will appear here.</p>
+                </div>
+                <button class="btn line small" id="toggleProfile" type="button" aria-controls="body2" hidden>Hide details</button>
+            </header>
+            <div class="stage-body" id="body2" hidden></div>
+            <div id="error2" role="alert"></div>
+        </section>
+    </li>
 
-    </main>
+    <li class="stage" id="stage3" data-anim="rise">
+        <div class="node" aria-hidden="true"><span>3</span></div>
+        <section class="card">
+            <header class="stage-head">
+                <div>
+                    <h2 tabindex="-1">Clean your data</h2>
+                    <p class="muted" id="summary3" role="status">Choose any extras, then start.</p>
+                </div>
+                <button class="btn line small" id="again" type="button" hidden>Change options</button>
+            </header>
+            <form class="stage-body" id="body3" hidden>
+                <div class="opts">
+                    <label class="opt">
+                        <input type="checkbox" id="opt-fuzz">
+                        <span><b>Merge similar values</b><small>Joins different spellings of the same value (fuzzy).</small></span>
+                    </label>
+                    <label class="opt">
+                        <input type="checkbox" id="opt-groups">
+                        <span><b>Age grouping</b><small>Adds an age range from the reference file.</small></span>
+                    </label>
+                    <div id="age-grouping" hidden>
+                        <label class="replace-ref">Replace reference file
+                            <input type="file" id="age-ref-file" accept=".txt" class="vh">
+                        </label>
+                        <span class="muted" id="age-ref-status" role="status"></span>
+                    </div>
+                    <label class="opt">
+                        <input type="checkbox" id="opt-gender">
+                        <span><b>Gender classification</b><small>Adds Woman, Girl, Man or Boy from gender and age.</small></span>
+                    </label>
+                </div>
+                <button class="btn" id="run-btn">Clean dataset {{ arrow() }}</button>
+            </form>
+            <div id="error3" role="alert"></div>
+        </section>
+    </li>
 
+    <li class="stage" id="stage4" data-anim="rise">
+        <div class="node" aria-hidden="true"><span>4</span></div>
+        <section class="card">
+            <header class="stage-head">
+                <div>
+                    <h2 tabindex="-1">Download the result</h2>
+                    <p class="muted" id="summary4" role="status">Your clean file will be ready here.</p>
+                </div>
+            </header>
+            <div class="stage-body" id="body4" hidden></div>
+        </section>
+    </li>
 
-    <script>
+</ol>
 
-        const fileInput = document.getElementById("fileInput");
+<template id="marker">
+    <div class="emblem marker">
+        <svg viewBox="0 0 104 104" fill="none" stroke-width="7">
+            <circle class="track" cx="52" cy="52" r="47"/>
+            <path class="spin" d="M52 5A47 47 0 0 1 99 52"/>
+        </svg>
+        <img src="/logo/mark.png" width="82" height="82" alt="">
+    </div>
+</template>
+{% endblock %}
 
-        const result = document.getElementById("result");
+{% block scripts %}
+<script>
+    const $ = id => document.getElementById(id);
+    const flow = $("flow"), drop = $("drop"), fileInput = $("fileInput");
+    const DEFAULT = [1, 2, 3, 4].map(n => $("summary" + n).textContent);
+    const ERROR_KIND_LABELS = {
+        validation_failed: "Validation error",
+        output_write_failed: "Output error",
+        bad_options: "Configuration error",
+        read_or_clean_failed: "File error",
+        network_error: "Connection error",
+        busy: "Server busy",
+    };
+    const OFFLINE = { error: "network_error",
+        message: "Could not reach the server. Make sure the app is running and try again." };
+    const MAX_UPLOAD_MB = {{ max_upload_mb }};
+    let filename = null, working = false;
 
-        const profileSection = document.getElementById("profileSection");
+    function escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+    const plural = (n, word) => `${Amel.format(n)} ${word}${n === 1 ? "" : "s"}`;
+    const stat = (n, l, alert) => `<div class="stat${alert ? " alert" : ""}"><div class="n"${
+        typeof n === "number" ? ` data-count="${n}"` : ""}>${n}</div><div class="l">${l}</div></div>`;
 
-        fileInput.addEventListener("change", async function () {
+    // ---- state -------------------------------------------------------------
+    function setBusy(active) {
+        working = active;
+        fileInput.disabled = active;
+        ["run-btn", "change", "again"].forEach(id => { $(id).disabled = active; });
+        Amel.busy(flow, active);
+    }
 
-            const file = fileInput.files[0];
+    /** Everything up to `n` is done, `n` is where the user is now. */
+    function goTo(n, move) {
+        Amel.stage(n);
+        $("change").hidden = n === 1;
+        $("again").hidden = n !== 4;
+        $("body1").hidden = n !== 1;
+        $("body3").hidden = n !== 3;
+        $("body4").hidden = n !== 4;
+        if (n < 4) { $("body4").replaceChildren(); $("summary4").textContent = DEFAULT[3]; }
+        if (n < 3) {
+            $("body2").hidden = true;
+            $("body2").replaceChildren();
+            $("toggleProfile").hidden = true;
+            $("summary3").textContent = DEFAULT[2];
+        }
+        if (move) {
+            const head = $("stage" + n).querySelector("h2");
+            head.focus({ preventScroll: true });
+            Amel.scrollTo($("stage" + n));
+        }
+    }
 
-            if (!file) {
-                return;
-            }
+    function clearErrors() { [1, 2, 3].forEach(n => $("error" + n).replaceChildren()); }
 
-            const formData = new FormData();
+    function showError(n, title, detail, status, retry) {
+        let kind = "", message = "Please try again.", failed = [];
+        if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+            kind = ERROR_KIND_LABELS[detail.error] || "";
+            message = detail.message || message;
+            failed = detail.failed_checks || [];
+        } else if (typeof detail === "string" && detail) {
+            message = detail;
+        }
+        const tag = [kind, status ? "HTTP " + status : ""].filter(Boolean).join(" · ");
+        $("error" + n).innerHTML = `
+            <div class="error-panel">
+                ${tag ? `<span class="kind">${escapeHtml(tag)}</span>` : ""}
+                <h3>${escapeHtml(title)}</h3>
+                <p>${escapeHtml(message)}</p>
+                ${failed.length ? `<ul>${failed.map(c =>
+                    `<li><strong>${escapeHtml(c.title || c.check)}</strong>: ${escapeHtml(c.detail)}</li>`).join("")}</ul>` : ""}
+            </div>`;
+        const panel = $("error" + n).firstElementChild;
+        if (retry) {
+            const b = document.createElement("button");
+            b.type = "button"; b.className = "btn small"; b.textContent = "Try again";
+            b.onclick = retry;
+            panel.append(b);
+        }
+        Amel.reveal(panel);
+    }
 
-            formData.append("file", file);
+    async function request(url, init) {
+        let response;
+        try { response = await fetch(url, init); }
+        catch (e) { console.error(e); return { ok: false, status: 0, detail: OFFLINE }; }
+        if (response.status === 401) { Amel.signIn(); return new Promise(() => {}); }
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, status: response.status, data, detail: data.detail };
+    }
 
+    // ---- 1 upload ----------------------------------------------------------
+    async function upload(file) {
+        if (!file || working) return;
+        clearErrors();
+        if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+            fileInput.value = "";
+            showError(1, "The file is too large",
+                `Files can be up to ${MAX_UPLOAD_MB} MB. This one is ${Amel.format(Math.ceil(file.size / 1048576))} MB.`);
+            return;
+        }
+        setBusy(true);
+        drop.classList.add("busy");
+        $("dropTitle").textContent = `Uploading ${file.name}…`;
+        const body = new FormData();
+        body.append("file", file);
+        const res = await request("/upload", { method: "POST", body });
+        drop.classList.remove("busy");
+        $("dropTitle").textContent = "Drop your file here";
+        fileInput.value = "";                 // so the same file can be chosen again
+        setBusy(false);
+        if (!res.ok) { showError(1, "The file was not uploaded", res.detail, res.status); return; }
+        openFile(res.data.filename);
+    }
 
-            try {
+    function reset() {
+        if (working) return;
+        filename = null;
+        clearErrors();
+        history.replaceState(null, "", "/");
+        $("summary1").textContent = DEFAULT[0];
+        $("summary2").textContent = DEFAULT[1];
+        goTo(1, true);
+        Amel.reveal($("body1"));
+    }
 
-                const response = await fetch("/upload", {
+    // ---- 2 profile ---------------------------------------------------------
+    async function openFile(name) {
+        filename = name;
+        clearErrors();
+        history.replaceState(null, "", "/profile/" + encodeURIComponent(name));
+        $("summary1").textContent = name;
+        $("summary2").textContent = "Looking through your file…";
+        goTo(2, true);
+        $("body2").innerHTML = '<div class="skeleton"><i></i><i></i><i></i></div>';
+        $("body2").hidden = false;
+        setBusy(true);
+        const res = await request("/api/profile/" + encodeURIComponent(name));
+        setBusy(false);
+        $("body2").hidden = true;
+        if (!res.ok) {
+            $("body2").replaceChildren();
+            $("summary2").textContent = DEFAULT[1];
+            showError(2, "The file could not be read", res.detail, res.status, () => openFile(name));
+            return;
+        }
+        renderProfile(res.data);
+        goTo(3);
+    }
 
-                    method: "POST",
+    function renderProfile(p) {
+        $("summary2").textContent = [plural(p.rows, "row"), plural(p.columns, "column"),
+            plural(p.total_missing_cells, "missing cell"),
+            ...(p.duplicates ? [plural(p.duplicates, "duplicate row")] : [])].join(" · ");
+        const rows = p.columns_info.map(c => `
+            <tr>
+                <td class="name" dir="auto" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</td>
+                <td><span class="role-pill">${escapeHtml(c.role)}</span></td>
+                <td><span class="type">${escapeHtml(c.type)}</span></td>
+                <td><div class="miss ${c.missing > 0 ? "some" : "none"}">
+                    <span class="bar" aria-hidden="true"><i style="width:${Number(c.missing_percent)}%"></i></span>
+                    ${Amel.format(c.missing)}${c.missing_percent > 0 ? ` (${Number(c.missing_percent)}%)` : ""}</div></td>
+                <td>${Amel.format(c.unique)}</td>
+            </tr>`).join("");
+        const body = $("body2");
+        body.innerHTML = `
+            ${(p.warnings || []).map(w => `<p class="notice bad">${escapeHtml(w)}</p>`).join("")}
+            <div class="stats">${stat(p.rows, "Rows")}${stat(p.columns, "Columns")}${stat(p.total_missing_cells, "Missing cells", p.total_missing_cells > 0)}</div>
+            <div class="table-scroll tall" tabindex="0" role="region" aria-label="Columns">
+                <table><thead><tr><th>Column</th><th>Role</th><th>Type</th><th>Missing</th><th>Unique</th></tr></thead>
+                <tbody>${rows}</tbody></table>
+            </div>`;
+        body.hidden = false;
+        $("toggleProfile").hidden = false;
+        $("toggleProfile").textContent = "Hide details";
+        $("toggleProfile").setAttribute("aria-expanded", "true");
+        Amel.reveal(body);
+        Amel.bars(body);
+    }
 
-                    body: formData
+    function setDetails(open) {
+        $("body2").hidden = !open;
+        $("toggleProfile").textContent = open ? "Hide details" : "Show details";
+        $("toggleProfile").setAttribute("aria-expanded", String(open));
+    }
 
-                });
+    // ---- 3 clean -----------------------------------------------------------
+    async function uploadAgeReference() {
+        const input = $("age-ref-file"), status = $("age-ref-status");
+        if (!input.files.length) return;
+        status.textContent = "Uploading…";
+        const body = new FormData();
+        body.append("file", input.files[0]);
+        const res = await request("/groups/reference", { method: "POST", body });
+        status.textContent = res.ok ? `Using ${res.data.reference_file}`
+            : (typeof res.detail === "string" ? res.detail : "Upload failed.");
+        input.value = "";
+    }
 
-
-                const data = await response.json().catch(() => ({}));
-
-
-                if (!response.ok) {
-
-                    alert(data.detail || "Upload failed.");
-
-                    return;
-
-                }
-
-                if (data.success) {
-
-                    result.style.display = "block";
-
-                    const filenameEl = document.getElementById("filename");
-                    filenameEl.textContent = "";
-
-                    const filenameTag = document.createElement("span");
-                    filenameTag.className = "success";
-                    filenameTag.textContent = `✓ ${data.filename}`;
-
-                    filenameEl.appendChild(filenameTag);
-
-                    document.getElementById("rows").textContent =
-                        data.rows;
-
-                    document.getElementById("columns").textContent =
-                        data.columns;
-
-                    profileSection.style.display = "block";
-
-                    document.getElementById("profileLink").href =
-                        `/profile/${encodeURIComponent(data.filename)}`;
-
-                } else {
-
-                    alert(data.message);
-
-                }
-
-            } catch (error) {
-
-                alert("Something went wrong while uploading the file.");
-
-                console.error(error);
-
-            }
-
+    async function clean() {
+        if (working || !filename) return;
+        clearErrors();
+        const payload = {};
+        if ($("opt-fuzz").checked) payload.fuzz = true;
+        if ($("opt-groups").checked) payload.age_grouping = true;
+        if ($("opt-gender").checked) payload.classify_gender = true;
+        $("summary3").textContent = "Cleaning your data. Large files can take a moment.";
+        $("body3").hidden = true;
+        setBusy(true);
+        const res = await request("/clean/" + encodeURIComponent(filename), {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
         });
+        setBusy(false);
+        $("body3").hidden = false;
+        if (!res.ok || !res.data.success) {
+            $("summary3").textContent = DEFAULT[2];
+            showError(3, "Cleaning did not complete", res.detail, res.status, clean);
+            return;
+        }
+        renderResult(res.data);
+    }
 
-    </script>
+    // ---- 4 result ----------------------------------------------------------
+    function renderResult(data) {
+        const r = data.report || {};
+        const passed = (r.self_check || {}).passed !== false;
+        const num = v => v == null ? "–" : Amel.format(v);
 
+        // one-line fuzzy-merge summary (no table)
+        const vn = r.value_normalization || {};
+        let merged = 0, cols = 0;
+        for (const k in vn) {
+            const m = vn[k].values_normalized || 0;
+            if (m) { merged += m; cols++; }
+        }
+        const notes = (data.warnings || []).map(escapeHtml);
+        if (merged) notes.push(`<strong>${plural(merged, "spelling")}</strong> merged across ${plural(cols, "column")}.`);
+        const ag = r.age_group;
+        if (ag) {
+            const used = (ag.ranges || []).filter(x => x.rows).length;
+            notes.push(`Added <code>${escapeHtml(ag.column)}</code>: <strong>${plural(ag.matched_rows, "row")}</strong> grouped by
+                <code>${escapeHtml(ag.source)}</code> into ${plural(used, "range")}${ag.unmatched_rows
+                ? `; <strong>${Amel.format(ag.unmatched_rows)}</strong> unmatched (<code>${
+                    escapeHtml(ag.out_value == null ? "null" : ag.out_value)}</code>)` : ""}.`);
+        }
+        const gc = r.age_gender_group;
+        if (gc) notes.push(`Added <code>${escapeHtml(gc.column)}</code> from <code>${escapeHtml(gc.gender_source)}</code> and
+            <code>${escapeHtml(gc.age_source)}</code>: ${["Woman", "Girl", "Man", "Boy"]
+                .map(k => `${Amel.format(gc.counts[k])} ${k}`).join(", ")},
+            ${Amel.format(gc.unknown_rows)} Unknown.`);
 
-</body>
+        $("summary3").textContent = "Done";
+        $("summary4").textContent = data.filename;
+        goTo(4);
+        const body = $("body4");
+        body.innerHTML = `
+            <div class="banner${passed ? "" : " warn"}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${passed
+                    ? '<path pathLength="1" d="M4 12.5l5.5 5.5L20 7"/>'
+                    : '<path pathLength="1" d="M12 5v9M12 18.5v.5"/>'}</svg>
+                ${passed ? "Your data is clean and ready" : "Completed with warnings. Please review before use."}
+            </div>
+            <div class="stats">
+                ${stat(`${num(r.original_rows)} &rarr; ${num(r.cleaned_rows)}`, "Rows before and after")}
+                ${stat(r.values_changed_total ?? 0, "Values changed")}
+                ${stat(r.flagged_rows ?? 0, "Rows flagged (kept)", r.flagged_rows > 0)}
+            </div>
+            ${notes.map(n => `<p class="note">${n}</p>`).join("")}
+            <div class="actions">
+                <a class="btn" href="/download/${encodeURIComponent(data.filename)}">
+                    <svg class="down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></svg>
+                    Download cleaned dataset
+                </a>
+                <button class="btn line" id="restart" type="button">Clean another file</button>
+            </div>
+            <h3>Preview</h3>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Cleaned data preview">${previewTable(data.preview)}</div>`;
+        $("restart").onclick = reset;
+        setDetails(false);
+        goTo(4, true);
+        Amel.reveal(body);
+    }
 
-</html>
+    function previewTable(rows) {
+        if (!rows || !rows.length) return '<p class="empty">No rows.</p>';
+        const cols = Object.keys(rows[0]);
+        return "<table><thead><tr>" + cols.map(c => `<th dir="auto">${escapeHtml(c)}</th>`).join("")
+            + "</tr></thead><tbody>" + rows.map(row => "<tr>"
+                + cols.map(c => `<td dir="auto">${escapeHtml(row[c] ?? "")}</td>`).join("") + "</tr>").join("")
+            + "</tbody></table>";
+    }
+
+    // ---- wiring ------------------------------------------------------------
+    fileInput.addEventListener("change", () => upload(fileInput.files[0]));
+    $("change").onclick = reset;
+    $("toggleProfile").onclick = () => setDetails($("body2").hidden);
+    $("again").onclick = () => { $("summary3").textContent = DEFAULT[2]; goTo(3, true); };
+    $("body3").onsubmit = e => { e.preventDefault(); clean(); };
+    $("opt-groups").onchange = e => { $("age-grouping").hidden = !e.target.checked; };
+    $("age-ref-file").onchange = uploadAgeReference;
+
+    // a file dropped anywhere must not make the browser leave the page
+    ["dragover", "drop"].forEach(type => addEventListener(type, e => e.preventDefault()));
+    drop.addEventListener("dragover", () => drop.classList.toggle("over", !working));
+    drop.addEventListener("dragleave", e => {
+        if (!drop.contains(e.relatedTarget)) drop.classList.remove("over");
+    });
+    drop.addEventListener("drop", e => {
+        drop.classList.remove("over");
+        upload(e.dataTransfer.files[0]);
+    });
+
+    goTo(1);
+    const initial = {{ filename | default(none) | tojson }};
+    if (initial) openFile(initial);
+</script>
+{% endblock %}

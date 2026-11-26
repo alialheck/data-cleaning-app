@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+
+{% block title %}Sign in{% endblock %}
+{% block hero_class %}compact{% endblock %}
+
+{% block hero %}
+<h1 data-anim="hero">Data Cleaner</h1>
+<p data-anim="hero">Sign in to prepare your datasets. New here? Choose a username and password, and the administrator will review your request.</p>
+{% endblock %}
+
+{% block content %}
+<section class="card auth" data-anim="rise">
+    <div class="tabs" role="group" aria-label="Choose an action">
+        <button type="button" data-mode="login" aria-pressed="true">Sign in</button>
+        <button type="button" data-mode="request" aria-pressed="false">Request access</button>
+    </div>
+    <form id="form">
+        <label class="field">Username
+            <input type="text" id="username" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required autofocus dir="auto">
+        </label>
+        <label class="field">Password
+            <span class="reveal">
+                <input type="password" id="password" autocomplete="current-password" maxlength="128" required>
+                <button type="button" id="show" aria-pressed="false">Show</button>
+            </span>
+            <small class="muted" id="hint" hidden>At least 8 characters</small>
+        </label>
+        <div id="message" role="alert"></div>
+        <button class="btn" id="submit">Sign in</button>
+    </form>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    const $ = id => document.getElementById(id);
+    const tabs = [...document.querySelectorAll(".tabs button")];
+    const LABEL = { login: "Sign in", request: "Send request" };
+    let mode = "login", sending = false;
+
+    function setMode(next) {
+        mode = next;
+        tabs.forEach(t => t.setAttribute("aria-pressed", String(t.dataset.mode === mode)));
+        $("submit").textContent = LABEL[mode];
+        $("hint").hidden = mode === "login";
+        $("password").minLength = mode === "login" ? 0 : 8;
+        $("password").autocomplete = mode === "login" ? "current-password" : "new-password";
+    }
+
+    function say(text, good) {
+        const p = document.createElement("p");
+        p.className = good ? "notice" : "notice bad";
+        p.textContent = text;
+        $("message").replaceChildren(p);
+        Amel.reveal(p);
+    }
+
+    // only ever continue to a page of this app
+    function destination() {
+        try {
+            const url = new URL(new URLSearchParams(location.search).get("next") || "/", location.origin);
+            if (url.origin === location.origin && url.pathname !== "/login") return url.pathname + url.search;
+        } catch (e) { /* fall through */ }
+        return "/";
+    }
+
+    $("form").onsubmit = async e => {
+        e.preventDefault();
+        if (sending) return;
+        sending = true;
+        $("submit").disabled = true;
+        $("submit").textContent = mode === "login" ? "Signing in…" : "Sending…";
+        $("message").replaceChildren();
+        const sent = mode;
+        try {
+            const res = await fetch("/api/auth/" + sent, {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username: $("username").value, password: $("password").value }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                say(typeof data.detail === "string" ? data.detail : "Please check the form and try again.");
+            } else if (sent === "login") {
+                location.replace(destination());
+                return;
+            } else {
+                $("password").value = "";
+                setMode("login");
+                say("Your request was sent. You can sign in once the administrator approves it.", true);
+            }
+        } catch (err) {
+            say("Could not reach the server. Make sure the app is running and try again.");
+        }
+        sending = false;
+        $("submit").disabled = false;
+        $("submit").textContent = LABEL[mode];
+    };
+
+    tabs.forEach(t => { t.onclick = () => { $("message").replaceChildren(); setMode(t.dataset.mode); }; });
+    $("show").onclick = () => {
+        const visible = $("password").type === "password";
+        $("password").type = visible ? "text" : "password";
+        $("show").textContent = visible ? "Hide" : "Show";
+        $("show").setAttribute("aria-pressed", String(visible));
+    };
+</script>
+{% endblock %}

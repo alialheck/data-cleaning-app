@@ -10,22 +10,27 @@ name: data-cleaning-app
 #        -> each task writes its result back into REDIS
 #   GET /jobs/{id}  reads that back: per-file status + summary
 #
-# One `worker` service with --concurrency=8 => up to 8 files in parallel.
-# Need more? Add worker processes:   docker compose up --scale worker=3   (=> 24)
+# WORKER_PROCESSES (3) files at a time per worker.  More only helps while there
+# is memory for it:   docker compose up --scale worker=2
 
 x-app-env: &app-env
   CELERY_BROKER_URL: redis://redis:6379/0      # the task queue
-  CELERY_RESULT_BACKEND: redis://redis:6379/1  # task return values / states
   JOB_STORE_URL: redis://redis:6379/2          # our own job + per-file records
+  OLLAMA_URL: http://host.docker.internal:11434  # local AI on the host (GPU)
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:latest}
+  RULES_DB: /app/rules/rules.db                # learned-rule library
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+  MALLOC_ARENA_MAX: 2                          # give memory back to the system
 
 services:
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "200mb",
+              "--maxmemory-policy", "noeviction"]   # a full queue refuses, it never forgets
+    mem_limit: 300m
     volumes:
       - redis-data:/data
-    ports:
-      - "6379:6379"
+    # no ports: only the api and worker can reach it, over the compose network
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -35,14 +40,38 @@ services:
 
   api:
     build: .
-    command: uvicorn main:app --host 0.0.0.0 --port 8001
-    environment: *app-env
+    command: python serve.py                     # HTTPS on 8443
+    init: true
+    mem_limit: ${API_MEMORY:-3g}
+    stop_grace_period: 30s
+    environment:
+      <<: *app-env
+      AUTH_DB: /app/rules/auth.db                # accounts (same named volume)
+      TLS_DIR: /app/rules/tls                    # HTTPS certificate (same volume)
+      HTTPS_BIND: 0.0.0.0                        # inside the container only
+      HTTPS_HOSTS: ${HTTPS_HOSTS:-}              # this PC's name / IP for other PCs
+      HEAVY_PROCESSES: ${HEAVY_PROCESSES:-6}     # files cleaned at once; the rest wait
+      POLARS_MAX_THREADS: 2                      # each: many files, not one fast one
+      # Docker shows everybody under one address
+      LOGIN_FAILURES_PER_ADDRESS: 400
+      REQUESTS_PER_ADDRESS: 60
+      ADMIN_USERNAME: ${ADMIN_USERNAME:?set ADMIN_USERNAME in .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
+      - rules-data:/app/rules           # shared by api + worker, survives rebuilds
       - ./uploads:/app/uploads          # api writes the uploads here...
       - ./data:/app/data                # ...and serves cleaned files from here
-      - ./dataset:/app/dataset          # age-range reference file(s)
+      - ./dataset:/app/dataset:ro       # age-range reference file(s)
     ports:
-      - "8001:8001"
+      # this PC only; BIND_ADDRESS=0.0.0.0 in .env opens it to the network
+      - "${BIND_ADDRESS:-127.0.0.1}:8443:8443"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,urllib.request as u;u.urlopen('https://127.0.0.1:8443/healthz',timeout=4,context=ssl._create_unverified_context())"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 40s
     depends_on:
       redis:
         condition: service_healthy
@@ -51,9 +80,16 @@ services:
   worker:
     build: .
     # prefork pool = separate OS processes = true parallel cleaning on Linux.
-    command: celery -A celery_app.celery_app worker --loglevel=info --concurrency=8
-    environment: *app-env
+    command: celery -A celery_app.celery_app worker --loglevel=info --concurrency=${WORKER_PROCESSES:-3}
+    init: true
+    mem_limit: ${WORKER_MEMORY:-3g}
+    stop_grace_period: 60s                       # finish the file in hand
+    environment:
+      <<: *app-env
+      POLARS_MAX_THREADS: 4
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
+      - rules-data:/app/rules           # shared by api + worker, survives rebuilds
       - ./uploads:/app/uploads          # same mounts as the api, so a worker
       - ./data:/app/data                # sees the uploaded files and writes back
     depends_on:
@@ -63,3 +99,4 @@ services:
 
 volumes:
   redis-data:
+  rules-data:

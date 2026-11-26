@@ -1,11 +1,12 @@
 fastapi==0.136.1
+starlette==1.8.0
 uvicorn==0.46.0
 jinja2==3.1.6
-python-multipart==0.0.27
+python-multipart==0.0.32
 polars==1.44.1
 fastexcel==0.21.0
 xlsxwriter==3.2.9
 pandera[polars]==0.33.1
 celery[redis]==5.6.3
 redis==5.2.1
-Unidecode>=1.2     # Arabic/other-script -> Latin for value normalization (GPL; swap for anyascii if the licence matters)
+Unidecode==1.4.0     # Arabic/other-script -> Latin for value normalization (GPL; swap for anyascii if the licence matters)
