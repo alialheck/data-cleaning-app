@@ -55,14 +55,17 @@ PIPELINE_PHASES = [
         "3.8 unify type-consistency groups + integer downcast (runs in phase 5)",
     ]),
     ("4 DETECTION", [
+        "4.0 table structure: records, or a grid of totals (dimensions x figures)",
         "4.1 categorical validation",
         "4.2 placeholder tokens",
         "4.3 numeric range checks",
-        "4.4 statistical outliers (IQR / MAD)",
+        "4.4 statistical outliers (IQR / MAD; log scale for skewed counts; "
+        "totals: against the same cell in other periods)",
         "4.5 cross-field + positive-sum rules",
         "4.6 drop fully-empty rows",
         "4.7 drop exact duplicates",
-        "4.8 flag near-duplicates",
+        "4.8 flag near-duplicates (never across dimensions or periods; differing "
+        "names must be spellings) + periods copied from an earlier period",
     ]),
     ("5 IMPUTATION + FINALIZE", [
         "5.1 fill missing values",

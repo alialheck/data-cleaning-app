@@ -5,7 +5,9 @@ import math
 
 import polars as pl
 
+from app.etl.fuzzy import jaro_winkler
 from app.etl.run import Run, _apply_row_rule, _capture, _log
+from app.etl.shape import dataset_shape
 from app.etl.values import _ROW_ID, _data_columns, _string_columns
 
 
@@ -42,20 +44,139 @@ def _iqr_mad_bounds(series, k, interpolation):
     return med - k * scaled, med + k * scaled, "MAD"
 
 
-def _near_duplicate_flags(df, columns, max_differing, max_combos):
+SKEWED = 2.0           # skewness above which a non-negative column is judged on a log scale
+JUMP_FACTOR = 10.0     # a cell 10x above / below its own other periods
+JUMP_MIN_MEDIAN = 20   # small counts swing a lot: 0 -> 3 is not a jump
+_MAX_GROUP = 50        # bigger groups of look-alikes are a pattern, not a typo
+
+
+def _outlier_fence(series, k, interpolation):
+    """``(mask_expr_builder, rule_text)`` for one numeric column, or ``None``.
+
+    Counts, money and populations are skewed: a few big values are normal, so
+    a fence drawn on the raw numbers marks every large town as an error.  When
+    a column is non-negative and skewed, the fence is drawn on log(1 + x) of
+    its positive values instead; zeros are a value of their own (nobody of
+    that age in that place) and are never called outliers by this test.
+    """
+    skew = series.skew() if series.len() > 2 else None
+    if series.min() >= 0 and skew is not None and skew > SKEWED:
+        positive = series.filter(series > 0)
+        if positive.n_unique() < 2:
+            return None
+        found = _iqr_mad_bounds(positive.log1p(), k, interpolation)
+        if found is None:
+            return None
+        lo, hi, method = found
+        lo_raw, hi_raw = math.expm1(lo), math.expm1(hi)
+        return ((lambda c: (pl.col(c) > 0) & ((pl.col(c) < lo_raw) | (pl.col(c) > hi_raw))),
+                f"{method} outlier on a log scale (skewed, skew {skew:.1f}) - "
+                f"value < {lo_raw:.6g} or > {hi_raw:.6g}, zeros never flagged")
+    found = _iqr_mad_bounds(series, k, interpolation)
+    if found is None:
+        return None
+    lo, hi, method = found
+    return ((lambda c: (pl.col(c) < lo) | (pl.col(c) > hi)),
+            f"{method} outlier - value < {lo:.6g} or > {hi:.6g}")
+
+
+def _period_jumps(df, column, key, time):
+    """Rows whose figure is 10x above or below the same cell in its other
+    periods (median of that cell's series, at least 3 periods)."""
+    others = [c for c in key if c != time]
+    stats = (df.group_by(others)
+             .agg(pl.col(column).median().alias("__med"), pl.col(column).count().alias("__n")))
+    med = df.select(others).join(stats, on=others, how="left", nulls_equal=True)
+    m, n, v = med["__med"], med["__n"], df[column].cast(pl.Float64)
+    return ((n >= 3) & (m >= JUMP_MIN_MEDIAN)
+            & ((v > m * JUMP_FACTOR) | (v < m / JUMP_FACTOR))).fill_null(False)
+
+
+def _similar_text(a, b):
+    """Two spellings of one name ("Ali Hasan" / "ali  hassan"); a missing value
+    is no evidence against it."""
+    if a is None or b is None:
+        return True
+    a, b = " ".join(str(a).casefold().split()), " ".join(str(b).casefold().split())
+    return a == b or jaro_winkler(a, b) >= 0.92
+
+
+def _keep_similar(df, column, key, dup):
+    """Of the rows that share ``key``, keep those whose ``column`` values are
+    spellings of each other: two different names are two different people."""
+    idx = dup.arg_true()
+    groups = (pl.DataFrame({"k": key.gather(idx), "v": df[column].cast(pl.String).gather(idx),
+                            "i": idx})
+              .group_by("k").agg("v", "i"))
+    keep = []
+    for values, rows in groups.select("v", "i").iter_rows():
+        if len(values) > _MAX_GROUP:
+            continue
+        for a, b in itertools.combinations(range(len(values)), 2):
+            if _similar_text(values[a], values[b]):
+                keep += (rows[a], rows[b])
+    return pl.zeros(df.height, pl.Boolean, eager=True).scatter(keep, True) if keep else None
+
+
+REPEAT_SHARE = 0.5     # of a period's rows that must copy an earlier period
+
+
+def _repeated_periods(df, columns, time):
+    """Rows of periods that repeat, figure for figure, an earlier period.
+
+    One cell that stays the same (a village with nobody over 80, year after
+    year) is normal; a period where at least half the cells are exact copies
+    of an earlier one was carried forward.  Only such periods are reported.
+
+    Returns ``(mask, summary)``; summary lists each period with repeated rows and
+    the earlier period it copies."""
+    rest = [c for c in columns if c != time]
+    frame = df.select(rest + [time]).with_row_index("__i")
+    key = frame.select(pl.struct(rest).hash().alias("__k"))["__k"]
+    frame = frame.with_columns(key.alias("__k")).sort(time, "__i", nulls_last=True)
+    frame = frame.with_columns(
+        (~pl.col("__k").is_first_distinct()).alias("__rep"),
+        pl.col(time).first().over("__k").alias("__from"),
+    )
+    repeated = frame.filter("__rep")
+    sizes = dict(df.group_by(time).len().iter_rows())
+    summary, rows = [], []
+    for period, part in repeated.group_by(time, maintain_order=True):
+        size = sizes.get(period[0], 0)
+        if part.height < 2 or part.height < REPEAT_SHARE * size:
+            continue
+        source = part["__from"].mode().sort()[0]
+        summary.append({"period": str(period[0]), "rows": size,
+                        "repeated": part.height, "same_as": str(source)})
+        rows.append(part["__i"])
+    if not rows:
+        return None, []
+    mask = pl.zeros(df.height, pl.Boolean, eager=True).scatter(pl.concat(rows), True)
+    return mask, summary
+
+
+def _near_duplicate_flags(df, columns, max_differing, max_combos, *,
+                          ignore=frozenset(), similar=frozenset()):
     """Boolean Series: True where the row equals another on all but <= D columns.
 
     Precise definition (D = ``max_differing``, comparison columns = ``columns``):
     a row R is a near-duplicate iff there is a DIFFERENT row R' and a set S of at
     most D columns such that R and R' are equal on every column in
-    ``columns \\ S`` (nulls compared equal).  Exact duplicates are assumed to
-    have been removed already, so for D = 1 "equal on all but one column"
-    implies the remaining column genuinely differs.
+    ``columns \\ S`` (nulls compared equal), where
+
+    * S never contains an ``ignore`` column: rows that differ there are different
+      records by definition (another year, another cell of a table of totals);
+    * if S is one ``similar`` column (free text such as a name), the two values
+      must be spellings of each other: same answers, different names = two people.
+
+    Exact duplicates are assumed to have been removed already.
 
     Returns ``(mask, combos_tried)`` or ``(None, reason)`` when skipped.
     """
     if len(columns) < 2:
         return None, "fewer than 2 comparison columns"
+    if len(set(columns) - set(ignore)) < 1:
+        return None, "every column tells records apart"
 
     total_combos = sum(
         math.comb(len(columns), d) for d in range(1, max_differing + 1)
@@ -79,14 +200,23 @@ def _near_duplicate_flags(df, columns, max_differing, max_combos):
     tried = 0
     for d in range(1, max_differing + 1):
         for held_out in itertools.combinations(columns, d):
-            if len(held_out) == len(columns):
+            if len(held_out) == len(columns) or set(held_out) & set(ignore):
                 continue
+            if len(held_out) > 1 and set(held_out) & set(similar):
+                continue                     # a different name AND more: too weak
             key = total
             for c in held_out:
                 key = key - hashes[c].reinterpret(signed=True)
             dup = key.is_duplicated()
+            if held_out[0] in similar and dup.any():
+                dup = _keep_similar(df, held_out[0], key, dup)
+                if dup is None:
+                    tried += 1
+                    continue
             mask = dup if mask is None else (mask | dup)
             tried += 1
+    if mask is None:
+        mask = pl.zeros(df.height, pl.Boolean, eager=True)
     return mask, tried
 
 
@@ -98,6 +228,15 @@ def implausible_values(run: Run) -> None:
     dropped_frames = run.dropped_frames
     id_like = run.id_like
     options = run.options
+
+    # 4.0 What kind of table is it?  (records, or a grid of totals) ------ #
+    run.shape = shape = dataset_shape(df, _data_columns(df), run.roles_by_name, id_like)
+    if shape["kind"] == "totals":
+        _log(change_log, step="structure",
+             rule=f"table of totals: one row per {' x '.join(shape['key'])} "
+                  f"({shape['coverage']:.0%} of combinations present); figures: "
+                  f"{', '.join(shape['measures'])}",
+             action="skip")
 
     # 4.1 Categorical validation against an expected set --------------- #
     cat_action = options["unexpected_category_action"]
@@ -177,21 +316,35 @@ def implausible_values(run: Run) -> None:
             series = df[column].drop_nulls()
             if series.n_unique() < options["outlier_min_unique"]:
                 continue
-            bounds_result = _iqr_mad_bounds(series, k, interp)
-            if bounds_result is None:
+            fence = _outlier_fence(series, k, interp)
+            if fence is None:
                 continue
-            lo, hi, method = bounds_result
-            mask = (pl.col(column) < lo) | (pl.col(column) > hi)
+            build, text = fence
             df = _apply_row_rule(
-                df, mask, action=o_action,
+                df, build(column), action=o_action,
                 flag_name=f"flag_outlier_{column}",
-                reason=(
-                    f"{column}: {method} outlier - value < {lo:.6g} or > {hi:.6g} "
-                    f"(k={k:g}, quantile interp={interp})"
-                ),
+                reason=f"{column}: {text} (k={k:g}, quantile interp={interp})",
                 step="outliers", dropped_frames=dropped_frames,
                 change_log=change_log, column=column, change_frames=change_frames,
             )
+
+        # in a table of totals, a figure is judged against the same cell in
+        # its other periods: 10x more or less than usual is worth a look
+        if shape["kind"] == "totals" and len(shape["time"]) == 1:
+            time = shape["time"][0]
+            for column in shape["measures"]:
+                if column in o_exclude or column not in df.columns:
+                    continue
+                df = _apply_row_rule(
+                    df, _period_jumps(df, column, shape["key"], time), action=o_action,
+                    flag_name=f"flag_jump_{column}",
+                    reason=(f"{column}: {JUMP_FACTOR:g}x above or below the same "
+                            f"{' x '.join(c for c in shape['key'] if c != time)} "
+                            f"in its other {time} values (median of >= 3, at least "
+                            f"{JUMP_MIN_MEDIAN})"),
+                    step="outliers", dropped_frames=dropped_frames,
+                    change_log=change_log, column=column, change_frames=change_frames,
+                )
 
     # 4.5 Cross-field logic + positive-sum rules  (plugins from options) --- #
     cf_action = options["cross_field_action"]
@@ -275,11 +428,41 @@ def surplus_rows(run: Run) -> None:
     # 4.8 Flag near-duplicates (see _near_duplicate_flags for the exact
     #     definition) - never dropped ------------------------------------ #
     near_duplicates_flagged = 0
+    run.repeated_periods = []
+    shape = getattr(run, "shape", None) or {"kind": "records", "key": [], "time": []}
+    roles = run.roles_by_name or {}
     if options["flag_near_duplicates"]:
         data_cols = _data_columns(df)
         d = options["near_duplicate_max_differing"]
+        if shape["kind"] == "totals":
+            # every row is one cell: rows that differ on a dimension are other
+            # cells.  What is left is the same cell given twice.
+            ignore, similar = set(shape["key"]), set()
+        else:
+            # the same answers in another year / month is a recurring record;
+            # two different names are two people
+            ignore = set(shape["time"])
+            similar = {c for c in data_cols if roles.get(c) == "text"}
+        if shape["kind"] == "totals" and len(shape["time"]) == 1 and df.height:
+            time = shape["time"][0]
+            mask, summary = _repeated_periods(df, data_cols, time)
+            if mask is not None:
+                df = df.with_columns(mask.alias("flag_repeats_earlier_period"))
+                run.repeated_periods = summary
+                copies = ", ".join(f"{s['period']} = {s['same_as']}" for s in summary
+                                   if s["repeated"] == s["rows"])
+                _log(change_log, step="repeated_periods",
+                     rule=(f"figures identical to the same cell in an earlier {time} - "
+                           "often carried forward rather than newly counted; kept"
+                           + (f" (whole periods: {copies})" if copies else "")),
+                     action="flag", rows=int(mask.sum()))
         if df.height == 0 or len(data_cols) < 2:
             pass
+        elif shape["kind"] == "records" and len(set(data_cols) - ignore) < 3:
+            _log(change_log, step="duplicates",
+                 rule="near-duplicate scan skipped (fewer than 3 columns to compare: "
+                      "agreeing on the rest would prove nothing)",
+                 action="skip")
         elif (df.height > options["near_duplicate_max_rows"]
               or len(data_cols) > options["near_duplicate_max_columns"]):
             _log(change_log, step="duplicates",
@@ -288,7 +471,8 @@ def surplus_rows(run: Run) -> None:
                  action="skip")
         else:
             mask, info = _near_duplicate_flags(
-                df, data_cols, d, options["near_duplicate_max_combos"]
+                df, data_cols, d, options["near_duplicate_max_combos"],
+                ignore=ignore, similar=similar,
             )
             if mask is None:
                 _log(change_log, step="duplicates",
@@ -297,13 +481,19 @@ def surplus_rows(run: Run) -> None:
                 near_duplicates_flagged = int(mask.sum())
                 if near_duplicates_flagged:
                     df = df.with_columns(mask.alias("flag_near_duplicate"))
+                    if shape["kind"] == "totals":
+                        what = (f"the same {' x '.join(shape['key'])} appears more than "
+                                "once with different figures")
+                    else:
+                        what = (f"row equals another row on all but <= {d} of the "
+                                f"{len(data_cols)} comparison columns (nulls compared "
+                                "equal"
+                                + (f"; a different {', '.join(sorted(ignore))} is another "
+                                   "record" if ignore else "")
+                                + ("; differing names must be spellings of each other"
+                                   if similar else "") + ")")
                     _log(change_log, step="duplicates",
-                         rule=(
-                             f"row equals another row on all but <= {d} of the "
-                             f"{len(data_cols)} comparison columns "
-                             "(nulls compared equal; exact duplicates already "
-                             "removed) - flagged, not removed"
-                         ),
+                         rule=f"{what} - flagged, not removed",
                          action="flag", rows=near_duplicates_flagged)
     run.df = df
     run.near_duplicates_flagged = near_duplicates_flagged

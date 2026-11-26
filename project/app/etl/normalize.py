@@ -934,8 +934,10 @@ def normalize_column(values, counts=None, *, column_name=None, column_type=None,
 
         variant = not aggressive or policy["conservative"] or _is_variant(
             nk[a], lat[a], counts.get(a, 0), nk[b], lat[b], counts.get(b, 0))
-        if not variant and score < 88:
-            continue                                  # not even worth a review
+        ca, cb = counts.get(a, 0), counts.get(b, 0)
+        established = min(ca, cb) >= 5 and min(ca, cb) * 3 > max(ca, cb)
+        if not variant and (score < 88 or established):
+            continue        # not even worth a review: two common, different names
         if score >= policy["threshold"]:
             if policy["conservative"]:
                 lvl = _LOW if (unsafe or score < 99) else _HIGH

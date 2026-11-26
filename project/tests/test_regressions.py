@@ -306,7 +306,10 @@ def test_blanks_can_be_left_as_they_are():
 
 
 def test_near_duplicates_match_their_definition():
-    df = pl.DataFrame({"a": [1, 1, 2, 3, 3, None], "b": ["x", "x", "y", "z", "w", "q"], "c": [1.0, 2.0, 9.0, 5.0, 5.0, None]})
+    # b is free text: rows 3 / 4 differ only by two spellings of one name
+    df = pl.DataFrame({"a": [1, 1, 2, 3, 3, None],
+                       "b": ["Ali", "Ali", "Rana", "Ali Hasan", "ali  Hassan", "Omar"],
+                       "c": [1.0, 2.0, 9.0, 5.0, 5.0, None]})
     out = clean_dataset(df, {"impute_all": False, "fill_missing": False})[0]
     assert out["flag_near_duplicate"].to_list() == [True, True, False, True, True, False]
     # equal values in different columns are not the same thing

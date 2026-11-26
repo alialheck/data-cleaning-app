@@ -359,6 +359,15 @@
         }
         const notes = (data.warnings || []).map(escapeHtml);
         if (merged) notes.push(`<strong>${plural(merged, "spelling")}</strong> merged across ${plural(cols, "column")}.`);
+        // whole periods that copy an earlier one, grouped by the period they copy
+        const copies = {};
+        for (const p of r.repeated_periods || []) {
+            if (p.repeated === p.rows) (copies[p.same_as] ||= []).push(p.period);
+        }
+        const copied = Object.entries(copies)
+            .map(([from, to]) => `<strong>${to.map(escapeHtml).join(", ")}</strong> repeat ${escapeHtml(from)}`);
+        if (copied.length) notes.push(`${copied.join("; ")} figure for figure. These were probably
+            carried forward rather than counted again. The rows are kept and marked.`);
         const ag = r.age_group;
         if (ag) {
             const used = (ag.ranges || []).filter(x => x.rows).length;

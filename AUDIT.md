@@ -89,5 +89,33 @@ A later re-run with only ~220 MB of free RAM on the PC was much slower for the n
 - Run it on a server with ≥ 8 GB free for the app (`API_MEMORY`, `HEAVY_PROCESSES`); then re-run `tests/load` to set the numbers.
 - Behind Docker every client has one address: sign-in limits are per address (raised in compose).
 - No automatic file retention yet; users can delete with `DELETE /api/files/{f}` (no button yet).
-- Containers run as root; the self-made HTTPS certificate must be trusted by each PC.
-- The production stack on port 8443 still runs the previous version until `docker compose up -d --build`.
+- Containers run as root.
+- The app serves plain HTTP on this PC (http://localhost:8090); set `HTTPS=on` before other PCs connect.
+
+## 6. Second review: detection (population table)
+
+An outside review of one real file (population by year × age group × municipality, 1,584 rows) reported 1,467 near-duplicates and 90 outliers. The data showed that both were wrong:
+
+- **Near-duplicates.** Year, age group and municipality together are unique, and every combination is present (11 × 18 × 8 = 1,584). The old rule ("equal on all but one of the 4 columns") therefore matched neighbouring cells. 1,440 rows differed only by year: 2016–2019 are an exact copy of 2015, and 2021–2024 of 2020. 48 rows had equal counts by chance, mostly 0.
+- **Outliers.** All 90 were Doha and Al Rayyan, the two biggest municipalities. One fence was drawn over all rows of a very skewed column (skew 3.3).
+
+| Problem | Cause | Change (`app/etl/shape.py`, `app/etl/phases/detect.py`) |
+|---|---|---|
+| Neighbouring cells of a table called near-duplicates | no idea of the table's structure | the table type is now recognised: a unique set of 2–4 dimension columns covering ≥ 50% of combinations. In a table of totals, only the same cell given twice is a near-duplicate |
+| Copied years reported as 1,467 "near-duplicates" | as above | reported as *periods copied from an earlier period* (`flag_repeats_earlier_period`, `report.repeated_periods`), only when ≥ 50% of a period's cells are copies, and on the later period only |
+| Big towns called outliers | raw IQR on skewed counts | log scale when a non-negative column has skew > 2; zeros never flagged by that test. Tables of totals: also a 10× jump against the same cell's other years (`flag_jump_*`) |
+| Two people with the same answers called near-duplicates | any single differing column accepted | differing free text (names) must be spellings of each other; a different year / month is a recurring record, not a duplicate; record tables with < 3 columns are not scanned |
+| Two common, different places (Al Rayyan ×198 / Al Dayyan ×198) offered for review with "0.95" | similarity score shown, frequency ignored for the review list | not offered (they were already never merged) |
+| Gender added from a column named "النوع" (type) or an age that is not in years | column chosen by name only | skipped unless ≥ 60% of values read as female / male and ≥ 95% of ages are 0–120 |
+
+**Results on that file:** near-duplicates 1,467 → 0, outliers 90 → 0, values changed 0 → 0. Eight years are reported as copies (2016–2019 of 2015, 2021–2024 of 2020). 24 cells are flagged as jumps: Al Sheehaniya has 0 people in every age group in 2014 but thousands later, and Doha 80+ is 0 in 2014. These are real gaps in the 2014 figures.
+
+**Other uploaded files (old → new):** Book1 near-duplicates 24 → 0 (a 2-column answer/score list); survey near-duplicates 4 → 2 (kept "زينب نزال" / "زينب حسين نزال", dropped two different people with the same answers). Values changed, cleaning time and review lists are unchanged on every file.
+
+**Tests:** `tests/test_detection.py` has 17 cases with known answers: grid detection, copied years, a ×100 typo, the same cell twice, a short list of people, names, recurring records, skewed counts with zeros, symmetric data, gender guards, value merging, and cleaning twice. Accuracy is only claimed for these constructed cases; there is no labelled real-world set.
+
+**Not changed (checked):**
+- gender comes only from the recorded value, never from names;
+- the AI is only asked about medium-confidence spellings, and its answers are cached;
+- learned rules are per account and need approval to share;
+- exact duplicates are the only rows removed.

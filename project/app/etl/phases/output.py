@@ -177,6 +177,8 @@ def build_report(run: Run) -> None:
             if e["step"] == "duplicates" and e["action"] == "drop"
         ),
         "near_duplicates_flagged": int(near_duplicates_flagged),
+        "dataset_shape": getattr(run, "shape", None),
+        "repeated_periods": getattr(run, "repeated_periods", []),
         "empty_rows_removed": sum(
             e["rows_affected"] for e in change_log if e["step"] == "empty_rows"
         ),

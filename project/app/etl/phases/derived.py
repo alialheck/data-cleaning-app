@@ -55,6 +55,30 @@ def _gender_token(value):
     return None
 
 
+MIN_GENDER_SHARE = 0.6     # of filled values that must read as female / male
+MIN_AGE_SHARE = 0.95       # of filled ages that must be 0 - 120
+
+
+def _not_people(df, gender_src, age_src):
+    """Why the columns do not describe people's gender and age, or ``None``.
+
+    A column called "النوع" (type) or "sex_ratio" is matched by name only; its
+    values decide.  The share is taken over distinct values weighted by rows,
+    so a few typos do not switch the feature off."""
+    values = df[gender_src].cast(pl.String).drop_nulls()
+    if values.len() == 0:
+        return f"{gender_src} is empty"
+    counts = values.value_counts()
+    known = sum(n for v, n in counts.iter_rows() if _gender_token(v))
+    if known / values.len() < MIN_GENDER_SHARE:
+        return (f"only {known / values.len():.0%} of {gender_src} reads as female / male, "
+                "so it does not look like a gender column")
+    ages = df[age_src].drop_nulls()
+    if ages.len() and ((ages >= 0) & (ages <= 120)).mean() < MIN_AGE_SHARE:
+        return f"{age_src} is not an age in years (values outside 0-120)"
+    return None
+
+
 def _free_name(df, name):
     """``name``, or the next free one: an incoming column is never replaced."""
     taken, n = name, 1
@@ -162,6 +186,9 @@ def age_gender_groups(run: Run) -> None:
             _log(change_log, step="age_gender_group",
                  rule="age_gender_group: skipped (no numeric age column found)",
                  action="skip")
+        elif reason := _not_people(df, gender_src, age_src):
+            _log(change_log, step="age_gender_group",
+                 rule=f"age_gender_group: skipped ({reason})", action="skip")
         else:
             distinct = df[gender_src].cast(pl.String).unique().to_list()
             tok_of = {v: _gender_token(v) for v in distinct}
