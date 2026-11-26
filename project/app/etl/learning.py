@@ -3,27 +3,38 @@
     known decision? -> deterministic reference? -> local AI (two passes)
         -> sandbox tests -> auto-approve (reversible only) or human review
 
-Approval policy: a rule is activated without a person only when it is
-*reversible* - removing one uniform unit from a whole column keeps every number
-exactly and records the unit.  Anything that depends on meaning (a word means
+Everything learned here belongs to the account whose data raised the question
+(see rule_store).  Approval policy: a rule is activated without a person only
+when it is *reversible* - removing one uniform unit from a whole column keeps
+every number exactly and records the unit - and then only for that account.  Anything that depends on meaning (a word means
 20, a month name means June, two categories are the same) waits for review,
 because a model can be confidently wrong and the output would still look valid.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import random
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
 
 from app.etl import rule_store as store
 from app.etl.ai_verify import OllamaClient, VerifierUnavailable
 from app.etl.rules import (
-    MAX_ISSUE_VALUES, MONTHS, MULTIPLIERS, RuleError, correction_scope,
-    column_scope, sandbox_validate, validate_spec,
+    MAX_ISSUE_VALUES,
+    MONTHS,
+    MULTIPLIERS,
+    RuleError,
+    column_scope,
+    correction_scope,
+    sandbox_validate,
+    validate_spec,
 )
+from app.etl.values import standardize_name
+from app.locks import slot
 
 logger = logging.getLogger("data_cleaning_app")
 MODES = ("off", "background", "inline")
@@ -62,7 +73,7 @@ def _allowed_results(issue):
     if kind == "date_months":
         return [*MONTHS, "unknown"]
     if kind == "category":
-        return [*issue["context"]["options"], "unknown"]
+        return [*sorted(issue["context"]["options"]), "unknown"]
     if kind == "number_affix":
         return ["unit", "multiplier", "code", "unknown"]
     return None
@@ -75,14 +86,21 @@ def _ask_twice(issue, values, client):
     prompt = _PROMPTS[kind].format(column=issue["column"], example=ctx.get("example"))
     allowed = _allowed_results(issue)
     system = _SYSTEM if kind == "number_affix" else _CAUTIOUS
-    passes = []
-    for seed in (1, 2):
-        order = list(values)
-        random.Random(seed).shuffle(order)
-        answer = client.map_values(system, prompt, order, allowed, seed=seed)
-        store.log("ai_call", kind=kind, column=issue["column"], values=len(order),
-                  model=client.model, seconds=client.last_seconds)
-        passes.append({v: answer.get(v, "unknown") for v in order})
+    # the same question from another file or person is not worth the GPU twice
+    question = hashlib.sha256(json.dumps(
+        [client.model, system, prompt, allowed, sorted(values)],
+        ensure_ascii=False).encode("utf-8")).hexdigest()
+    passes = store.cached_answer(question)
+    if passes is None:
+        passes = []
+        for seed in (1, 2):
+            order = sorted(values)      # the question itself must not depend on the file
+            random.Random(seed).shuffle(order)
+            answer = client.map_values(system, prompt, order, allowed, seed=seed)
+            store.log(issue["owner"], "ai_call", kind=kind, column=issue["column"],
+                      values=len(order), model=client.model, seconds=client.last_seconds)
+            passes.append({v: answer.get(v, "unknown") for v in order})
+        store.cache_answer(question, passes)
     a, b = passes
     agreed = {v: a[v] for v in values if a[v] == b[v] and a[v] != "unknown"}
     same = sum(a[v] == b[v] for v in values) / len(values)
@@ -114,13 +132,13 @@ def _reference_map(issue):
 def _register(issue, spec, *, source, confidence, auto, values):
     ok, tests = sandbox_validate(issue["kind"], issue["scope"], issue["column"], spec)
     if not ok:
-        store.decide(issue["kind"], issue["scope"], values, "rejected")
-        store.log("validation_failed", kind=issue["kind"], spec=spec,
+        store.decide(issue["owner"], issue["kind"], issue["scope"], values, "rejected")
+        store.log(issue["owner"], "validation_failed", kind=issue["kind"], spec=spec,
                   tests=[t for t in tests if not t["passed"]])
         return {"status": "invalid"}
     rule_id, status = store.register(
         issue["kind"], issue["scope"], issue["column"], spec, source=source,
-        confidence=confidence, auto_approve=auto,
+        confidence=confidence, auto_approve=auto, owner=issue["owner"],
         evidence={"tests": [t["test"] for t in tests], "column": issue["column"],
                   "rows": {i["value"]: i["rows"] for i in issue["values"]
                            if i["value"] in values},
@@ -142,7 +160,7 @@ def resolve_issue(issue, client):
         fixed = [i["value"] for i in issue["values"]
                  if i["value"].casefold() in MULTIPLIERS]
         if fixed:
-            store.decide(kind, scope, fixed, "kept")
+            store.decide(issue["owner"], kind, scope, fixed, "kept")
             issue["values"] = [i for i in issue["values"] if i["value"] not in fixed]
 
     todo = [i["value"] for i in issue["values"]]
@@ -168,20 +186,22 @@ def resolve_issue(issue, client):
             outcomes.append(_register(issue, spec, source="ai", confidence=confidence,
                                       auto=auto, values=used))
         # no confident answer: leave the data as it is and do not ask again
-        store.decide(kind, scope, [v for v in batch if v not in used], "kept")
+        store.decide(issue["owner"], kind, scope, [v for v in batch if v not in used], "kept")
     return outcomes, bool(rest)
 
 
-_run_lock = threading.Lock()
-
-
-def process_open_issues(limit=20, client=None):
-    """Work through the queue; safe to call from several processes at once."""
+def process_open_issues(limit=100, client=None, owner=None):
+    """Work through the queue (one owner's, or everybody's).  Safe to call from
+    several processes at once: each issue is claimed by exactly one, and the model
+    itself admits only as many calls as the hardware can take."""
     client = client or OllamaClient()
     done = []
-    with _run_lock:
+    # one pass over the whole queue at a time is enough, whichever process runs it
+    with _process_lock, slot(store.db_path().parent, "learning", 1, wait=1) as mine:
+        if owner is None and not mine:
+            return done
         for _ in range(limit):
-            issue = store.claim_issue()
+            issue = store.claim_issue(owner)
             if issue is None:
                 break
             try:
@@ -198,31 +218,41 @@ def process_open_issues(limit=20, client=None):
     return done
 
 
-_executor = None
+_process_lock = threading.Lock()        # one learner per process
+_wanted = threading.Event()
+_starting = threading.Lock()
+_thread = None
 
 
-def _safe_process():
-    try:
-        process_open_issues()
-    except Exception:  # noqa: BLE001 - background work must not surface
-        logger.exception("background learning failed")
+def _background():
+    while True:
+        _wanted.wait()
+        _wanted.clear()
+        try:
+            process_open_issues()
+        except Exception:  # noqa: BLE001 - background work must not surface
+            logger.exception("background learning failed")
+        time.sleep(.2)                  # several files finishing together: one pass
 
 
 def start_background():
-    """Learn off the request path (one thread: a local model is one GPU)."""
-    global _executor
-    if _executor is None:
-        _executor = ThreadPoolExecutor(1, thread_name_prefix="learning")
-    _executor.submit(_safe_process)
+    """Learn off the request path, in one thread.  However many files ask, at
+    most one more pass is queued."""
+    global _thread
+    with _starting:
+        if _thread is None or not _thread.is_alive():
+            _thread = threading.Thread(target=_background, name="learning", daemon=True)
+            _thread.start()
+    _wanted.set()
 
 
 # --------------------------------------------------------------------------- #
 # people
 # --------------------------------------------------------------------------- #
-def approve(rule_id, version, *, edits=None, exclude=()):
+def approve(rule_id, version, *, edits=None, exclude=(), owners=None):
     """Approve a pending version, optionally fixing or dropping entries.  The
     edited rule goes through the sandbox again before it can become active."""
-    rule = store.get_rule(rule_id)
+    rule = store.get_rule(rule_id, owners)
     pending = next((v for v in (rule or {}).get("versions", [])
                     if v["version"] == version and v["status"] == "pending"), None)
     if pending is None:
@@ -244,14 +274,28 @@ def approve(rule_id, version, *, edits=None, exclude=()):
         raise RuleError("validation failed: " + "; ".join(
             f"{t['test']} {t['detail']}" for t in tests if not t["passed"]))
     return store.approve(rule_id, version, spec, rejected=rejected,
-                         corrected=len(edits))
+                         corrected=len(edits), owners=owners)
 
 
-def add_corrections(column, corrections):
-    """A user's own value fixes for one column, remembered for future files."""
-    from app.etl.clean import _standardize_name
+def approve_offer(offer_id):
+    """Put an offered rule into the shared library, after testing it again."""
+    offer = store.get_offer(offer_id)
+    spec = validate_spec(offer["kind"], offer["spec"])
+    column = offer["scope"].partition(":")[2] if offer["kind"] == "category" else "value"
+    ok, tests = sandbox_validate(offer["kind"], offer["scope"], column, spec)
+    if not ok:
+        raise RuleError("validation failed: " + "; ".join(
+            f"{t['test']} {t['detail']}" for t in tests if not t["passed"]))
+    store.close_offer(offer_id, "approved")
+    rule_id, status = store.register(
+        offer["kind"], offer["scope"], column, spec, source="shared", confidence=0.95,
+        evidence={"tests": [t["test"] for t in tests]}, auto_approve=True)
+    return {"rule_id": rule_id, "status": status}
 
-    column = _standardize_name(column)
+
+def add_corrections(column, corrections, owner=store.SHARED):
+    """A user's own value fixes for one column, remembered for their next files."""
+    column = standardize_name(column)
     spec = validate_spec("correction", {"map": corrections})
     scope = correction_scope(column)
     ok, tests = sandbox_validate("correction", scope, column, spec)
@@ -260,6 +304,6 @@ def add_corrections(column, corrections):
             f"{t['test']} {t['detail']}" for t in tests if not t["passed"]))
     rule_id, status = store.register(
         "correction", scope, column, spec, source="user", confidence=0.95,
-        evidence={"tests": [t["test"] for t in tests]}, auto_approve=True)
-    store.record_correction([column_scope(column), scope, "any"], list(corrections))
+        evidence={"tests": [t["test"] for t in tests]}, auto_approve=True, owner=owner)
+    store.record_correction([column_scope(column), scope, "any"], list(corrections), owner)
     return {"rule_id": rule_id, "status": status}

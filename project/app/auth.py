@@ -14,25 +14,25 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import os
 import re
 import secrets
-import sqlite3
 import time
 import unicodedata
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from starlette.concurrency import run_in_threadpool
+import anyio
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 
+from app import limits
+from app.config import LOGIN_FAILURES_PER_ADDRESS, REQUESTS_PER_ADDRESS, ROOT
+from app.sqlite import transaction
+
 logger = logging.getLogger("data_cleaning_app")
 
-_ROOT = Path(__file__).resolve().parents[2]
 COOKIE = "amel_session"
 # over HTTPS: browsers only accept a __Host- cookie when it is Secure, so a plain
 # HTTP page on the same host can neither read nor replace it
@@ -40,8 +40,8 @@ SECURE_COOKIE = "__Host-amel_session"
 SESSION_SECONDS = 12 * 3600
 WINDOW = 15 * 60                 # sliding window for the attempt limits below
 MAX_PER_ACCOUNT = 8              # wrong passwords per address + username
-MAX_PER_ADDRESS = 40             # wrong passwords per address
-MAX_REQUESTS = 5                 # access requests per address
+MAX_PER_ADDRESS = LOGIN_FAILURES_PER_ADDRESS
+MAX_REQUESTS = REQUESTS_PER_ADDRESS
 MAX_PENDING = 200                # unanswered requests kept at once
 PASSWORD_MIN, PASSWORD_MAX = 8, 128
 ADMIN_PASSWORD_MIN = 12
@@ -61,7 +61,6 @@ CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 CREATE TABLE IF NOT EXISTS attempts (key TEXT NOT NULL, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS attempts_key ON attempts(key, at);
 """
-_ready = set()
 
 
 class AuthError(Exception):
@@ -74,7 +73,7 @@ class AuthError(Exception):
 # storage
 # --------------------------------------------------------------------------- #
 def db_path():
-    return Path(os.environ.get("AUTH_DB") or (_ROOT / "data" / "auth" / "auth.db")).resolve()
+    return Path(os.environ.get("AUTH_DB") or (ROOT / "data" / "auth" / "auth.db")).resolve()
 
 
 def _add_folders(con):
@@ -91,28 +90,15 @@ def _new_folder():
     return secrets.token_hex(8)
 
 
-@contextmanager
+def _prepare(con):
+    con.executescript(_SCHEMA)
+    con.execute("BEGIN IMMEDIATE")
+    _add_folders(con)
+    con.execute("COMMIT")
+
+
 def _tx(write=True):
-    path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, timeout=15, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    try:
-        if path not in _ready:
-            con.executescript(_SCHEMA)
-            con.execute("BEGIN IMMEDIATE")
-            _add_folders(con)
-            con.execute("COMMIT")
-            _ready.add(path)
-        con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield con
-        con.execute("COMMIT")
-    except BaseException:
-        if con.in_transaction:
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
+    return transaction(db_path(), _prepare, write=write)
 
 
 # --------------------------------------------------------------------------- #
@@ -154,7 +140,7 @@ def _config(key):
     if value is not None:
         return value
     try:
-        lines = (_ROOT / ".env").read_text(encoding="utf-8").splitlines()
+        lines = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
     except OSError:
         return ""
     for line in lines:
@@ -236,7 +222,11 @@ def login(username, password, address):
         con.execute("INSERT INTO sessions VALUES (?,?,?)",
                     (_token_hash(token), user["id"], now + SESSION_SECONDS))
         con.execute("UPDATE users SET last_login=? WHERE id=?", (now, user["id"]))
+        # a success was not a wrong guess: it must not count against the address,
+        # which many people can share
         con.execute("DELETE FROM attempts WHERE key=?", (account,))
+        con.execute("DELETE FROM attempts WHERE rowid=(SELECT MAX(rowid) FROM attempts "
+                    "WHERE key=?)", (source,))
     return token
 
 
@@ -327,10 +317,23 @@ def decide(user_id, action, admin):
 # --------------------------------------------------------------------------- #
 # the guard
 # --------------------------------------------------------------------------- #
-PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/request"}
+PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/request", "/healthz"}
 PUBLIC_PREFIXES = ("/static/", "/logo/")
-# learned rules change everyone's results, so they are the admin's to approve
-ADMIN_PREFIXES = ("/admin", "/api/admin", "/rules", "/api/rules", "/api/corrections")
+ADMIN_PREFIXES = ("/admin", "/api/admin")
+_COMMON_HEADERS = [
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"same-origin"),
+    (b"cross-origin-opener-policy", b"same-origin"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+    # everything comes from this server; the pages' own scripts are inline
+    (b"content-security-policy",
+     b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+     b"img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; "
+     b"frame-ancestors 'none'"),
+]
+# session checks have threads of their own: no other work can starve them
+_session_threads = anyio.CapacityLimiter(16)
 
 
 def cookie_name(request):
@@ -354,19 +357,18 @@ class AuthGuard:
             return await self.app(scope, receive, send)
 
         request, path = Request(scope), scope["path"]
-        if path.startswith(PUBLIC_PREFIXES):
-            return await self.app(scope, receive, send)
+        public_file = path.startswith(PUBLIC_PREFIXES)
 
         async def secured(message):
             if message["type"] == "http.response.start":
                 message.setdefault("headers", [])
-                message["headers"] += [
-                    (b"cache-control", b"no-store"),      # nothing left after sign-out
-                    (b"x-frame-options", b"DENY"),
-                    (b"x-content-type-options", b"nosniff"),
-                    (b"referrer-policy", b"same-origin"),
-                ]
+                message["headers"] += _COMMON_HEADERS
+                if not public_file:
+                    message["headers"].append((b"cache-control", b"no-store"))
             await send(message)
+
+        if public_file or path == "/healthz":
+            return await self.app(scope, receive, secured)
 
         async def refuse(response):
             await response(scope, receive, secured)
@@ -377,7 +379,9 @@ class AuthGuard:
                 and urlsplit(origin).netloc != request.headers.get("host")):
             return await refuse(JSONResponse({"detail": "Cross-site request refused."}, 403))
 
-        user = await run_in_threadpool(session_user, request.cookies.get(cookie_name(request)))
+        token = request.cookies.get(cookie_name(request))
+        user = await anyio.to_thread.run_sync(
+            session_user, token, limiter=_session_threads) if token else None
         scope.setdefault("state", {})["user"] = user
         if user is None and path not in PUBLIC_PATHS:
             if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
@@ -385,6 +389,10 @@ class AuthGuard:
                 return await refuse(RedirectResponse(
                     "/login" + ("" if target == "/" else "?next=" + quote(target, safe="")), 303))
             return await refuse(JSONResponse({"detail": "Please sign in."}, 401))
+        if user and not limits.requests.allow(user["folder"]):
+            return await refuse(JSONResponse(
+                {"detail": "Too many requests. Please slow down."}, 429,
+                headers={"Retry-After": "15"}))
         if user and user["role"] != "admin" and _under(path, ADMIN_PREFIXES):
             return await refuse(JSONResponse(
                 {"detail": "Only the administrator can do this."}, 403))

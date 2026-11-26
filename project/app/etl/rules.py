@@ -26,6 +26,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.etl.values import _CODE_NAME_RE, _ID_NAME_RE
+
 KINDS = ("correction", "number_affix", "number_words", "date_months", "category")
 MONTHS = ("January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December")
@@ -237,8 +239,6 @@ def apply_rules(df, rules, *, protected=(), junk_upper=(), strip_chars="",
     height, and never a value turned into null.  A rule that breaks either is
     skipped and reported - it cannot damage the data.
     """
-    from app.etl.clean import _ID_NAME_RE
-
     applied, failures = [], []
     protected = set(protected)
     order = {k: i for i, k in enumerate(KINDS)}
@@ -248,7 +248,8 @@ def apply_rules(df, rules, *, protected=(), junk_upper=(), strip_chars="",
         if (column not in df.columns or df[column].dtype != pl.String
                 or column in protected):
             continue
-        id_like = bool(_ID_NAME_RE.search(column)) or _personal(column)
+        id_like = bool(_ID_NAME_RE.search(column) or _CODE_NAME_RE.search(column)
+                       or _personal(column))
         for rule in rules:
             kind = rule["kind"]
             if kind == "correction":
@@ -302,7 +303,6 @@ def detect_issues(df, roles, *, protected=(), junk_upper=(), strip_chars=""):
 
     Works on distinct values, so cost does not grow with duplicated rows.
     """
-    from app.etl.clean import _ID_NAME_RE
     from app.etl.normalize import basic_normalize
 
     issues, protected = [], set(protected)
@@ -311,7 +311,8 @@ def detect_issues(df, roles, *, protected=(), junk_upper=(), strip_chars=""):
                      "month_name")
                 or column in protected or column not in df.columns
                 or df[column].dtype != pl.String
-                or _ID_NAME_RE.search(column) or _FREETEXT_NAME.search(column)
+                or _ID_NAME_RE.search(column) or _CODE_NAME_RE.search(column)
+                or _FREETEXT_NAME.search(column)
                 or _personal(column)):
             continue
         counts = (
@@ -369,7 +370,9 @@ def detect_issues(df, roles, *, protected=(), junk_upper=(), strip_chars=""):
                     issues.append(_issue(
                         "number_affix", f"{r['side']}:{r['affix']}", column,
                         [(r["affix"], r["len"])], side=r["side"],
-                        example=r["example"], uniform=uniform))
+                        # the shape is all the model needs, not somebody's value
+                        example=re.sub(r"\d+(?:[.,]\d+)*", "12", r["example"]).lstrip("-"),
+                        uniform=uniform))
                 continue
 
         # words standing where numbers should be

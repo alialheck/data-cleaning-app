@@ -17,7 +17,8 @@ Keys (Redis db 2 by default; every key gets a TTL):
 
 Per-file blob::
 
-    {"name", "status": pending|running|done|failed, "task_id", "error", "summary"}
+    {"name", "status": pending|running|done|failed, "task_id", "attempts", "error",
+     "summary"}
 
 Job ``status`` is always *derived* from the per-file statuses (never trusted
 from the hash), so concurrent workers and task retries cannot corrupt it:
@@ -36,10 +37,11 @@ import uuid
 
 import redis
 
+from app.config import MAX_ACTIVE_JOB_FILES, REDIS_TIMEOUT, TASK_MAX_ATTEMPTS
 
 JOB_STORE_URL = os.environ.get("JOB_STORE_URL", "redis://localhost:6379/2")
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", 60 * 60 * 24 * 7))
-JOB_STALE_SECONDS = int(os.environ.get("JOB_STALE_SECONDS", 60 * 35))
+JOB_STALE_SECONDS = int(os.environ.get("JOB_STALE_SECONDS", 60 * 20))
 
 FILE_STATUSES = ("pending", "running", "done", "failed")
 
@@ -50,7 +52,10 @@ def get_client():
     """Lazily-created module-level Redis client (``decode_responses=True``)."""
     global _client
     if _client is None:
-        _client = redis.Redis.from_url(JOB_STORE_URL, decode_responses=True)
+        # never wait for a Redis that does not answer
+        _client = redis.Redis.from_url(
+            JOB_STORE_URL, decode_responses=True, socket_timeout=REDIS_TIMEOUT,
+            socket_connect_timeout=REDIS_TIMEOUT, health_check_interval=30)
     return _client
 
 
@@ -75,13 +80,32 @@ def _files_key(job_id):
 def _new_file_blob(name):
     return {
         "name": name, "status": "pending",
-        "task_id": None, "error": None, "summary": None,
+        "task_id": None, "attempts": 0, "error": None, "summary": None,
     }
+
+
+class TooManyFiles(Exception):
+    """The account already has as many files queued as it may."""
+
+
+def active_files(owner):
+    """How many of the owner's files are still queued or running."""
+    r = get_client()
+    recent = r.zrangebyscore(_owner_key(owner), time.time() - JOB_STALE_SECONDS, "+inf")
+    if not recent:
+        return 0
+    pipe = r.pipeline()
+    for job_id in recent:
+        pipe.hvals(_files_key(job_id))
+    return sum(json.loads(blob)["status"] in ("pending", "running")
+               for blobs in pipe.execute() for blob in blobs)
 
 
 def create_job(owner, source_filenames, options=None):
     """Register ``owner``'s job over ``source_filenames``; return its id."""
     r = get_client()
+    if active_files(owner) + len(source_filenames) > MAX_ACTIVE_JOB_FILES:
+        raise TooManyFiles(f"You can have {MAX_ACTIVE_JOB_FILES} files waiting at a time.")
     job_id = uuid.uuid4().hex
     now = time.time()
     key, files_key = _job_key(job_id), _files_key(job_id)
@@ -152,8 +176,38 @@ def _derive_status(r, job_id, *, pending_blob=None):
     return "pending"
 
 
+def queue_status():
+    """Files waiting for a worker, and how fast Redis answers."""
+    started = time.perf_counter()
+    get_client().ping()
+    ms = round((time.perf_counter() - started) * 1000, 1)
+    broker = redis.Redis.from_url(
+        os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"),
+        socket_timeout=REDIS_TIMEOUT, socket_connect_timeout=REDIS_TIMEOUT)
+    try:
+        return {"ping_ms": ms, "files_waiting": broker.llen("celery")}
+    finally:
+        broker.close()
+
+
+def delete_job(owner, job_id):
+    """Forget a job that could not be queued."""
+    pipe = get_client().pipeline()
+    pipe.delete(_job_key(job_id), _files_key(job_id))
+    pipe.zrem("jobs", job_id)
+    pipe.zrem(_owner_key(owner), job_id)
+    pipe.execute()
+
+
 def mark_file_running(job_id, name, task_id):
-    _write_file(job_id, name, status="running", task_id=task_id)
+    """Start an attempt.  False when the file has used them up: it was handed out
+    again because it ended its worker, and it would end the next one too."""
+    raw = get_client().hget(_files_key(job_id), name)
+    attempts = (json.loads(raw).get("attempts") or 0 if raw else 0) + 1
+    if attempts > TASK_MAX_ATTEMPTS:
+        return False
+    _write_file(job_id, name, status="running", task_id=task_id, attempts=attempts)
+    return True
 
 
 def mark_file_done(job_id, name, summary):

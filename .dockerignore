@@ -20,3 +20,5 @@ project/server.log
 data/rules/
 data/auth/
 data/tls/
+project/tests/
+project/*.log

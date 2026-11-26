@@ -5,7 +5,7 @@
 
 {% block hero %}
 <h1 data-anim="hero">Learned rules</h1>
-<p data-anim="hero">Proposals change nothing until you approve them. Check every row: the AI can be wrong.</p>
+<p data-anim="hero">These rules are yours and only change your own files. Proposals change nothing until you approve them. Check every row: the AI can be wrong.</p>
 {% endblock %}
 
 {% block content %}
@@ -14,6 +14,7 @@
     <div id="stats" class="stats" data-anim="rise"><div class="stat"><div class="l">Loading…</div></div></div>
     <div data-anim="rise">
         <h2>Waiting for review</h2><div id="pending"></div>
+        <div id="offersBox" hidden><h2>Offered to everyone</h2><div id="offers"></div></div>
         <h2>Library</h2><div id="library"></div>
         <p><button id="prev" class="btn small line" type="button">Previous</button>
            <button id="next" class="btn small line" type="button">Next</button>
@@ -33,7 +34,7 @@
 <script>
   // all data is inserted with textContent / value, never as HTML
   const $ = id => document.getElementById(id), PAGE = 50;
-  let offset = 0;
+  let offset = 0, admin = false;
   function el(tag, text, props) {
     const e = document.createElement(tag);
     if (text !== undefined) e.textContent = text;
@@ -98,19 +99,36 @@
     const act = r.versions.find(v => v.version === r.active_version);
     const card = el("div", undefined, { className: "card" });
     card.append(
-      el("h3", `${title(r)} · v${r.active_version}${r.enabled ? "" : " (disabled)"}`),
+      el("h3", `${title(r)} · v${r.active_version}${r.enabled ? "" : " (disabled)"}${r.shared ? " · shared with everyone" : ""}`),
       el("p", `Confidence ${Math.round(r.confidence * 100)}% · used ${r.successes} · failed ${r.failures} · corrected ${r.corrections} · ${act.source}`, { className: "muted" }),
       el("p", act.spec.map
         ? Object.entries(act.spec.map).slice(0, 30).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; ")
-        : `${act.spec.side} "${act.spec.affix}"`),
-      action(r.enabled ? "Disable" : "Enable", "line",
-        () => api(`/api/rules/${r.id}/${r.enabled ? "disable" : "enable"}`, {})));
+        : `${act.spec.side} "${act.spec.affix}"`));
+    if (r.offer) card.append(el("p", { pending: "Offered to everyone. Waiting for the administrator.",
+      approved: "Shared with everyone.", rejected: "The administrator kept this rule private." }[r.offer], { className: "muted" }));
+    if (r.shared && !admin) return card;
+    card.append(action(r.enabled ? "Disable" : "Enable", "line",
+      () => api(`/api/rules/${r.id}/${r.enabled ? "disable" : "enable"}`, {})));
+    if (r.can_offer && r.enabled && !r.offer) card.append(action("Offer to everyone", "line",
+      () => api(`/api/rules/${r.id}/offer`, {})));
     r.versions.filter(v => v.status === "superseded" && !v.evidence.delta).slice(0, 5).forEach(v =>
       card.append(action(`Roll back to v${v.version}`, "line", () => api(`/api/rules/${r.id}/rollback/${v.version}`, {}))));
     return card;
   }
+  function offerCard(o) {
+    const card = el("div", undefined, { className: "card" });
+    card.append(el("h3", `${o.kind.replace("_", " ")} · ${o.scope}`),
+      el("p", o.spec.map ? Object.entries(o.spec.map).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; ")
+        : `${o.spec.side} "${o.spec.affix}"`),
+      action("Share with everyone", "navy", () => api(`/api/admin/offers/${o.id}/approve`, {})),
+      action("Keep private", "line bad", () => api(`/api/admin/offers/${o.id}/reject`, {})));
+    return card;
+  }
   async function load() {
     const data = await api(`/api/rules?limit=${PAGE}&offset=${offset}`), s = data.stats;
+    admin = data.admin;
+    $("offersBox").hidden = !data.offers.length;
+    $("offers").replaceChildren(...data.offers.map(offerCard));
     $("stats").replaceChildren(...[["Active rules", s.active_rules], ["To review", s.pending],
       ["Queued issues", s.open_issues], ["AI calls so far", s.ai_calls]].map(([k, v]) => {
         const d = el("div", undefined, { className: "stat" });

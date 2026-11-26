@@ -36,7 +36,6 @@ only when there are no failures of any kind.
 
 import polars as pl
 
-
 _NUMERIC_DTYPES = (
     pl.Int8, pl.Int16, pl.Int32, pl.Int64,
     pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Float32, pl.Float64,
@@ -170,13 +169,10 @@ def _summarize_failures(failure_cases, schema_spec, max_cases):
     }
 
 
-def validate_cleaned_schema(df, options, report=None, *, id_like=None,
-                            roles_by_name=None):
+def validate_cleaned_schema(df, options, report=None, *, id_like=None):
     """Validate ``df`` against a schema derived from ``options`` + ``report``.
 
-    Always returns a dict; never raises.  ``roles_by_name`` is accepted for a
-    stable call signature but not currently used.  See the module docstring for
-    the shape of the result.
+    Always returns a dict; never raises.  See the module docstring for its shape.
     """
     options = options or {}
     max_cases = max(int(options.get("schema_validation_max_cases", 100) or 0), 0)

@@ -30,6 +30,9 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 
+from app.config import AI_CONCURRENCY, AI_RETRY_SECONDS, AI_WAIT_SECONDS
+from app.locks import slot
+
 
 class VerifierUnavailable(RuntimeError):
     """The verifier could not run (missing package / key / network)."""
@@ -88,6 +91,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
+_down_until = 0.0
+
+
+def _ai_folder():
+    from app.etl import rule_store
+
+    return rule_store.db_path().parent        # the folder every process shares
+
+
 class OllamaClient:
     def __init__(self, model=None, timeout=None):
         self.model = model or os.environ.get("OLLAMA_MODEL") or DEFAULT_MODEL
@@ -98,7 +110,15 @@ class OllamaClient:
         self.last_seconds = 0.0
 
     def chat_json(self, system, user, schema, *, seed=1):
-        """One schema-constrained reply as a Python object."""
+        """One schema-constrained reply as a Python object.
+
+        At most ``AI_CONCURRENCY`` calls run at a time, over all processes; after
+        an outage the model is left alone for ``AI_RETRY_SECONDS``, so a broken
+        model costs one timeout and not one per file.
+        """
+        global _down_until
+        if time.monotonic() < _down_until:
+            raise VerifierUnavailable("Ollama was unavailable a moment ago")
         body = json.dumps({
             "model": self.model, "stream": False, "format": schema,
             "keep_alive": "5m",
@@ -107,14 +127,18 @@ class OllamaClient:
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
         }).encode("utf-8")
-        started = time.perf_counter()
-        try:
-            request = urllib.request.Request(
-                self.url + "/api/chat", body, {"Content-Type": "application/json"})
-            with _opener.open(request, timeout=self.timeout) as resp:
-                reply = json.load(resp)
-        except Exception as exc:                  # down / model missing / timeout
-            raise VerifierUnavailable(f"Ollama call failed ({exc})") from exc
+        with slot(_ai_folder(), "ai", AI_CONCURRENCY, AI_WAIT_SECONDS) as free:
+            if not free:
+                raise VerifierUnavailable("the local AI is busy")
+            started = time.perf_counter()
+            try:
+                request = urllib.request.Request(
+                    self.url + "/api/chat", body, {"Content-Type": "application/json"})
+                with _opener.open(request, timeout=self.timeout) as resp:
+                    reply = json.load(resp)
+            except Exception as exc:              # down / model missing / timeout
+                _down_until = time.monotonic() + AI_RETRY_SECONDS
+                raise VerifierUnavailable(f"Ollama call failed ({exc})") from exc
         self.last_seconds = round(time.perf_counter() - started, 2)
         # malformed output is the model's fault, not an outage -> ValueError
         return json.loads(reply["message"]["content"])

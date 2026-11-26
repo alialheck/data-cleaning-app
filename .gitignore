@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.ruff_cache/
 
 # Virtual environments
 venv/
@@ -23,8 +24,6 @@ data/output/*
 data/rules/
 data/auth/
 data/tls/
-project/control/*
-!project/control/.gitkeep
 
 # Unrelated local installs / backups (not part of the app)
 oracleJdk-26/

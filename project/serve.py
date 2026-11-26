@@ -14,6 +14,8 @@ from pathlib import Path
 
 import uvicorn
 
+from app.config import MAX_CONNECTIONS
+
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(os.environ.get("HTTPS_PORT") or 8443)
 DAYS, RENEW_SECONDS = 397, 30 * 24 * 3600
@@ -76,7 +78,10 @@ def main():
                                 subject_names(os.environ.get("HTTPS_HOSTS") or ""))
     uvicorn.run("main:app", host=os.environ.get("HTTPS_BIND") or "127.0.0.1", port=PORT,
                 ssl_certfile=str(cert), ssl_keyfile=str(key),
-                proxy_headers=False)       # nothing in front of it to trust
+                proxy_headers=False,       # nothing in front of it to trust
+                access_log=False,          # app/logs.py logs requests, without file names
+                server_header=False, backlog=2048, timeout_keep_alive=15,
+                limit_concurrency=MAX_CONNECTIONS, timeout_graceful_shutdown=20)
 
 
 if __name__ == "__main__":

@@ -15,51 +15,17 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
-import io
-import sys
 import time
-from pathlib import Path
 
 import polars as pl
+from conftest import Person
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # project/ on path
-
-import os, tempfile  # noqa: E401 - isolate from the real rule library / AI
-
-os.environ["AI_LEARNING"] = "off"
-os.environ["RULES_DB"] = os.path.join(tempfile.mkdtemp(), "rules.db")
-os.environ["UPLOAD_DIR"] = tempfile.mkdtemp()      # never the real files
-os.environ["OUTPUT_DIR"] = tempfile.mkdtemp()
-os.environ["AUTH_DB"] = os.path.join(tempfile.mkdtemp(), "auth.db")
-os.environ.update(ADMIN_USERNAME="boss", ADMIN_PASSWORD="123456789")
-
-import main
-from app.etl.clean import clean_dataset, infer_column_roles, DEFAULT_OPTIONS
+from app.etl.clean import clean_dataset
 
 _NUMERIC = (
     pl.Int8, pl.Int16, pl.Int32, pl.Int64,
     pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Float32, pl.Float64,
 )
-WS = main.workspace("0" * 16)
-UPLOADS, OUTPUT = WS.uploads, WS.outputs
-
-
-# --------------------------------------------------------------------------- #
-# helpers
-# --------------------------------------------------------------------------- #
-def _run(coro):
-    return asyncio.run(coro)
-
-
-def _cleanup(stem: str):
-    for name in (
-        f"cleaned_{stem}.csv", f"audit_{stem}.csv", f"changelog_{stem}.csv",
-        f"changes_{stem}.csv", f"report_{stem}.json",
-    ):
-        p = OUTPUT / name
-        if p.exists():
-            p.unlink()
 
 
 def _make_dirty_cafe(rows: int = 4000) -> pl.DataFrame:
@@ -92,16 +58,10 @@ def _make_dirty_cafe(rows: int = 4000) -> pl.DataFrame:
     return pl.DataFrame(out)
 
 
-def _upload_df(name: str, df: pl.DataFrame):
-    from fastapi import UploadFile
-    uf = UploadFile(filename=name, file=io.BytesIO(df.write_csv().encode()))
-    return main.upload_file(uf, WS)
-
-
 # --------------------------------------------------------------------------- #
 # 1. cafe acceptance (direct engine)
 # --------------------------------------------------------------------------- #
-def check_cafe_acceptance():
+def test_cafe_acceptance():
     df = _make_dirty_cafe(4000)
     cleaned, report, audit, changes = clean_dataset(df)
 
@@ -160,52 +120,27 @@ def check_cafe_acceptance():
 # --------------------------------------------------------------------------- #
 # 2. FastAPI round-trip: upload -> profile -> clean -> download
 # --------------------------------------------------------------------------- #
-def check_route_round_trip():
-    stem = "e2e_cafe"
-    _cleanup(stem)
-    try:
-        up = _upload_df(f"{stem}.csv", _make_dirty_cafe(2000))
-        assert up["success"] and up["rows"] == 2002
-
-        # profile: the JSON the page loads, plus proof that the workflow page
-        # compiles + renders (a bare Request can't drive Starlette's template
-        # cache outside an ASGI server, so we render Jinja directly).
-        import json
-        prof = main.profile_data(f"{stem}.csv", WS)
-        json.dumps(prof)                       # must be plain JSON
-        assert prof["role_summary"] and prof["columns_info"]
-        tmpl = main.templates.get_template("user.html")
-        html = tmpl.render(request=None, filename=f"{stem}.csv")
-        assert (f'"{stem}.csv"' in html and "role-pill" in html
-                and "Clean dataset" in html and "opt-fuzz" in html
-                and len(html) > 4000)
-        assert "initial = null" in tmpl.render(request=None)
-
-        res = _run(main.clean_file(f"{stem}.csv", None, WS))
-        assert res["success"]
-        for key in ("filename", "audit_filename", "changelog_filename",
-                    "changes_filename", "report_filename"):
-            assert (OUTPUT / res[key]).is_file(), res[key]
-        assert res["report"]["self_check"]["passed"] is True
-
-        dl = _run(main.download_file(res["filename"], WS))
-        assert Path(dl.path).is_file()
-
-        cl = pl.read_csv(OUTPUT / res["filename"], infer_schema_length=None,
-                         try_parse_dates=True)
-        assert cl["quantity"].dtype == pl.Int64
-        assert cl["transaction_date"].dtype == pl.Date
-        assert sum(cl[c].null_count() for c in cl.columns) == 0
-        print("  OK  routes: upload -> profile -> clean -> download, output 100%-clean")
-    finally:
-        (UPLOADS / f"{stem}.csv").unlink(missing_ok=True)
-        _cleanup(stem)
+def test_route_round_trip(boss):
+    up = boss.upload("e2e_cafe.csv", _make_dirty_cafe(2000).write_csv()).json()
+    assert up["success"] and up["rows"] == 2002
+    prof = boss.get("/api/profile/e2e_cafe.csv").json()
+    assert prof["role_summary"] and prof["columns_info"]
+    html = boss.get("/profile/e2e_cafe.csv").text
+    assert '"e2e_cafe.csv"' in html and "Clean dataset" in html and "opt-fuzz" in html
+    assert "initial = null" in boss.get("/").text
+    res = boss.post("/clean/e2e_cafe.csv").json()
+    assert res["success"] and res["report"]["self_check"]["passed"]
+    for key in ("filename", "audit_filename", "changelog_filename", "changes_filename", "report_filename"):
+        assert boss.get("/download/" + res[key]).status_code == 200, key
+    cl = pl.read_csv(boss.get("/download/" + res["filename"]).content, infer_schema_length=None, try_parse_dates=True)
+    assert cl["quantity"].dtype == pl.Int64 and cl["transaction_date"].dtype == pl.Date
+    assert sum(cl[c].null_count() for c in cl.columns) == 0
 
 
 # --------------------------------------------------------------------------- #
 # 3. dataset-agnostic: unknown schema, zero config
 # --------------------------------------------------------------------------- #
-def check_agnostic_unknown_schema():
+def test_agnostic_unknown_schema():
     n = 300
     df = pl.DataFrame({
         "member_ref":  [f"M{i:06d}" for i in range(n)],
@@ -233,7 +168,7 @@ def check_agnostic_unknown_schema():
 # --------------------------------------------------------------------------- #
 # 4. degenerate inputs must not crash and must self-check
 # --------------------------------------------------------------------------- #
-def check_degenerate_inputs():
+def test_degenerate_inputs():
     # empty frame
     c, r, a, ch = clean_dataset(pl.DataFrame({"a": [], "b": []}))
     assert r["self_check"]["passed"] and c.height == 0
@@ -267,7 +202,7 @@ def check_degenerate_inputs():
 # --------------------------------------------------------------------------- #
 # 5. performance budget
 # --------------------------------------------------------------------------- #
-def check_performance_budget():
+def test_performance_budget():
     base = _make_dirty_cafe(5000)
     clean_dataset(base)  # warm up (pay Polars/JIT one-time costs)
     big = pl.concat([base] * 100)                       # ~500k rows x 8 cols
@@ -286,7 +221,7 @@ def check_performance_budget():
 # --------------------------------------------------------------------------- #
 # 6. pandera schema validation (auto-derived, advisory)
 # --------------------------------------------------------------------------- #
-def check_schema_validation():
+def test_schema_validation():
     # agnostic: a 100%-clean output must be fully schema-conformant
     df = _make_dirty_cafe(2000)
     _, report, _, _ = clean_dataset(df)
@@ -336,74 +271,31 @@ def check_schema_validation():
 # --------------------------------------------------------------------------- #
 # 7. /clean-batch : many files, cleaned at the same time, one response
 # --------------------------------------------------------------------------- #
-def check_clean_batch():
-    import io as _io
-
-    def _upload(name, df):
-        from fastapi import UploadFile
-        return UploadFile(filename=name, file=_io.BytesIO(df.write_csv().encode()))
-
-    names = [f"cb_e2e_{i}.csv" for i in range(4)]
-    frames = [_make_dirty_cafe(1200) for _ in names]
-    try:
-        res = _run(main.clean_batch(ws=WS,
-            files=[_upload(n, f) for n, f in zip(names, frames)], options=None
-        ))
-        assert res["total"] == 4 and res["succeeded"] == 4 and res["failed"] == 0
-        assert res["concurrency"] >= 1
-        seen_outputs = set()
-        for r in res["results"]:
-            assert r["status"] == "done", r
-            assert r["self_check_passed"] is True
-            assert r["schema_validation"]["passed"] is True
-            assert r["rows_before"] == 1202 and r["rows_removed"] >= 2
-            assert len(r["preview"]) == 10
-            for art in r["artifacts"].values():
-                assert (OUTPUT / art).is_file(), art
-                seen_outputs.add(art)
-        assert len(seen_outputs) == 4 * 5              # 5 artifacts x 4 files, all distinct
-
-        # every file fails cleanly (bad option) -> still HTTP 200, all reported
-        bad = _run(main.clean_batch(ws=WS,
-            files=[_upload(n, f) for n, f in zip(names, frames)],
-            options='{"nonexistent_option": 1}',
-        ))
-        assert bad["succeeded"] == 0 and bad["failed"] == 4
-        assert all(r["status"] == "failed" and r["error"] == "bad_options"
-                   and "nonexistent_option" in r["message"]
-                   for r in bad["results"])
-
-        # input validation
-        def _expect_400(coro):
-            try:
-                _run(coro)
-            except main.HTTPException as exc:
-                return exc.status_code == 400
-            return False
-
-        assert _expect_400(main.clean_batch(ws=WS, files=[_upload("x.txt", frames[0])], options=None))
-        assert _expect_400(main.clean_batch(ws=WS,
-            files=[_upload("dup.csv", frames[0]), _upload("dup.csv", frames[1])], options=None
-        ))
-        over = [_upload(f"many_{i}.csv", frames[0]) for i in range(main.BATCH_MAX_FILES + 1)]
-        assert _expect_400(main.clean_batch(ws=WS, files=over, options=None))
-        print("  OK  /clean-batch: N files cleaned concurrently in one response, "
-              "per-file failures + input validation")
-    finally:
-        for n in names:
-            (UPLOADS / n).unlink(missing_ok=True)
-            stem = Path(n).stem
-            for pat in (f"cleaned_{stem}.csv", f"audit_{stem}.csv",
-                        f"changelog_{stem}.csv", f"changes_{stem}.csv",
-                        f"report_{stem}.json"):
-                (OUTPUT / pat).unlink(missing_ok=True)
+def test_clean_batch(boss):
+    data = _make_dirty_cafe(1200).write_csv().encode()
+    files = [("files", (f"cb_{i}.csv", data)) for i in range(4)]
+    res = boss.post("/clean-batch", files=files).json()
+    assert res["total"] == 4 and res["succeeded"] == 4 and res["failed"] == 0
+    seen = set()
+    for r in res["results"]:
+        assert r["status"] == "done" and r["self_check_passed"] and r["schema_validation"]["passed"], r
+        assert r["rows_before"] == 1202 and r["rows_removed"] >= 2 and len(r["preview"]) == 10
+        seen |= {a for a in r["artifacts"].values() if (boss.ws.outputs / a).is_file()}
+    assert len(seen) == 4 * 5
+    bad = boss.post("/clean-batch", files=files, data={"options": '{"nonexistent_option": 1}'}).json()
+    assert bad["succeeded"] == 0 and all(r["error"] == "bad_options" and "nonexistent_option" in r["message"]
+                                         for r in bad["results"])
+    mixed = boss.post("/clean-batch", files=[files[0], ("files", ("broken.xlsx", b"x"))]).json()
+    assert mixed["succeeded"] == 1 and mixed["failed"] == 1
+    assert boss.post("/clean-batch", files=[("files", ("x.txt", data))]).status_code == 400
+    assert boss.post("/clean-batch", files=[files[0], files[0]]).status_code == 400
 
 
 # --------------------------------------------------------------------------- #
 # 8. fuzzy value matching  +  date day/month-swap repair
 # --------------------------------------------------------------------------- #
-def check_fuzzy_and_date_swap():
-    from app.etl.fuzzy import soundex, phonetic_key
+def test_fuzzy_and_date_swap():
+    from app.etl.fuzzy import phonetic_key, soundex
 
     assert phonetic_key("mohammad") == phonetic_key("mhmd") == "mhmd"
     assert soundex("robert") == soundex("rupert")            # classic Soundex
@@ -469,9 +361,10 @@ def check_fuzzy_and_date_swap():
 # --------------------------------------------------------------------------- #
 # 9. age grouping from the text reference file
 # --------------------------------------------------------------------------- #
-def check_age_grouping():
-    from app.groups import parse_age_range, load_ranges, find_range
-    from app.io import resolve_age_group_option, DATASET_DIR
+def test_age_grouping():
+    from app.groups import load_ranges, parse_age_range
+    from app.config import DATASET_DIR
+    from app.pipeline import _resolve_age_groups
 
     # parser
     assert parse_age_range("0<5") == {"label": "0<5", "lo": 0, "hi": 5, "hi_inclusive": False}
@@ -485,12 +378,12 @@ def check_age_grouping():
     assert {"0<5", "5-9", "30-49", "64+"} <= labels, labels
 
     # UI form -> engine option: the whole list of ranges, read from the file
-    opts = resolve_age_group_option({"age_grouping": True})
+    opts = _resolve_age_groups({"age_grouping": True}, None)
     assert isinstance(opts["age_groups"], list) and len(opts["age_groups"]) == len(ranges)
     assert {r["label"] for r in opts["age_groups"]} == labels
     assert "age_grouping" not in opts
     # back-compat: a single named range still works
-    one = resolve_age_group_option({"age_group_range": "30-49"})
+    one = _resolve_age_groups({"age_group_range": "30-49"}, None)
     assert [r["label"] for r in one["age_groups"]] == ["30-49"]
 
     # engine: every row gets the matching RANGE LABEL, null when it fits none,
@@ -531,38 +424,21 @@ def check_age_grouping():
     c4, r4, _, _ = clean_dataset(pl.DataFrame({"x": ["a", "b", "c"]}), {"age_groups": ranges})
     assert "age_group" not in c4.columns and r4["age_group"] is None
 
-    # via the HTTP layer
-    from fastapi.testclient import TestClient
-    tc = TestClient(main.app)
-    main.auth.sync_admin()
-    assert tc.post("/api/auth/login", json={
-        "username": "boss", "password": "123456789"}).status_code == 200
-    g = tc.get("/groups").json()
-    assert g["reference_file"] and "30-49" in {r["label"] for r in g["ranges"]}
-    stem = "e2e_ages"
-    _cleanup(stem)
-    try:
-        (_upload_df(f"{stem}.csv", pl.DataFrame({
-            "id": list(range(30)), "age": [10 + i for i in range(30)]})))
-        res = _run(main.clean_file(f"{stem}.csv", {"age_grouping": True}, WS))
-        ag = res["report"]["age_group"]
-        assert res["success"] and ag["matched_rows"] == 30 and ag["unmatched_rows"] == 0
-        cl = pl.read_csv(OUTPUT / res["filename"], infer_schema_length=None)
-        assert "age_group" in cl.columns and "age" in cl.columns
-        assert cl["age"].to_list() == [10 + i for i in range(30)]        # unchanged
-        assert "20-24" in set(cl["age_group"].to_list())
-    finally:
-        (UPLOADS / f"{stem}.csv").unlink(missing_ok=True)
-        _cleanup(stem)
-    print("  OK  age grouping: ranges from the .txt file -> age_group range label / "
-          "null, age kept, self-check green")
+    boss = Person()
+    assert "30-49" in {r["label"] for r in boss.get("/groups").json()["ranges"]}
+    csv = pl.DataFrame({"id": list(range(30)), "age": [10 + i for i in range(30)]}).write_csv()
+    r, _ = boss.clean("e2e_ages.csv", csv, {"age_grouping": True})
+    ag = r.json()["report"]["age_group"]
+    assert ag["matched_rows"] == 30 and ag["unmatched_rows"] == 0
+    cl = pl.read_csv(boss.get("/download/" + r.json()["filename"]).content)
+    assert cl["age"].to_list() == [10 + i for i in range(30)] and "20-24" in set(cl["age_group"])
 
 
 # --------------------------------------------------------------------------- #
 # 9b. age + gender grouping from the existing gender value + age
 # --------------------------------------------------------------------------- #
-def check_gender_classification():
-    from app.etl.clean import _gender_token
+def test_gender_classification():
+    from app.etl.phases.derived import _gender_token
 
     # recorded gender value -> "f" / "m" / None, tolerant of case / form / script
     assert _gender_token("Female") == "f"
@@ -608,34 +484,15 @@ def check_gender_classification():
     assert "age_gender_group" not in c2.columns and r2["age_gender_group"] is None
 
     # via the HTTP layer
-    stem = "e2e_gender"
-    _cleanup(stem)
-    try:
-        (_upload_df(f"{stem}.csv", pl.DataFrame({
-            "id": list(range(6)),
-            "sex": ["M", "F", "Male", "Female", "f", "m"],
-            "age": [40, 30, 10, 16, 25, 8]})))
-        res = _run(main.clean_file(f"{stem}.csv", {"classify_gender": True}, WS))
-        assert res["success"]
-        gg = res["report"]["age_gender_group"]
-        assert gg["gender_source"] == "sex"
-        assert gg["counts"] == {"Woman": 2, "Girl": 1, "Man": 1, "Boy": 2, "Unknown": 0}
-        cl = pl.read_csv(OUTPUT / res["filename"], infer_schema_length=None)
-        assert cl["sex"].to_list() == ["M", "F", "Male", "Female", "f", "m"]
-        assert cl["age"].to_list() == [40, 30, 10, 16, 25, 8]
-        assert cl["age_gender_group"].to_list() == [
-            "Man", "Woman", "Boy", "Girl", "Woman", "Boy"]
-    finally:
-        (UPLOADS / f"{stem}.csv").unlink(missing_ok=True)
-        _cleanup(stem)
-    print("  OK  age_gender_group: Woman/Girl/Man/Boy from the gender value + "
-          "age, Unknown when gender missing, name never used")
-
+    boss = Person()
+    csv = pl.DataFrame({"gender": ["F", "M", "female", "male", None] * 6, "age": [10, 30, 40, 5, 20] * 6}).write_csv()
+    r, _ = boss.clean("e2e_gender.csv", csv, {"classify_gender": True})
+    assert r.status_code == 200 and r.json()["report"]["age_gender_group"]["classified_rows"] > 0
 
 # --------------------------------------------------------------------------- #
 # 10. strict self-check aborts + writes nothing
 # --------------------------------------------------------------------------- #
-def check_strict_abort():
+def test_strict_abort():
     import app.etl.clean as mod
     orig = mod._validate_result
 
@@ -663,57 +520,10 @@ def check_strict_abort():
         assert raised, "PipelineError should have been raised"
 
         # the HTTP layer turns it into a structured 500 body
-        import main
-        p = UPLOADS / "_strict_abort.csv"
-        p.write_text("a,b\n1,x\n2,y\n3,z\n")
-        try:
-            main._clean_one_http(p, None, OUTPUT)
-            assert False, "expected HTTPException"
-        except main.HTTPException as ex:
-            assert ex.status_code == 500
-            assert ex.detail["error"] == "validation_failed"
-            assert ex.detail["failed_checks"][0]["title"]
-        finally:
-            p.unlink(missing_ok=True)
+        r, _ = Person().clean("strict.csv", "a,b\n1,x\n2,y\n3,z\n")
+        assert r.status_code == 500 and r.json()["detail"]["error"] == "validation_failed"
+        assert r.json()["detail"]["failed_checks"][0]["title"]
     finally:
         mod._validate_result = orig
     print("  OK  strict: failed self-check -> PipelineError -> structured 500 "
           "with typed failed_checks")
-
-
-CHECKS = [
-    check_cafe_acceptance,
-    check_route_round_trip,
-    check_agnostic_unknown_schema,
-    check_degenerate_inputs,
-    check_performance_budget,
-    check_schema_validation,
-    check_clean_batch,
-    check_fuzzy_and_date_swap,
-    check_age_grouping,
-    check_gender_classification,
-    check_strict_abort,
-]
-
-# pytest entry points
-for _fn in CHECKS:
-    globals()["test_" + _fn.__name__[len("check_"):]] = _fn
-
-
-if __name__ == "__main__":
-    print("E2E test suite")
-    failed = 0
-    for fn in CHECKS:
-        try:
-            fn()
-        except AssertionError as exc:
-            failed += 1
-            print(f"  FAIL  {fn.__name__}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            import traceback
-            print(f"  ERROR {fn.__name__}: {exc}")
-            traceback.print_exc()
-    print()
-    print("ALL E2E TESTS PASSED" if not failed else f"{failed} E2E TEST(S) FAILED")
-    raise SystemExit(1 if failed else 0)

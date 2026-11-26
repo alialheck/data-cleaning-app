@@ -127,6 +127,7 @@
         bad_options: "Configuration error",
         read_or_clean_failed: "File error",
         network_error: "Connection error",
+        busy: "Server busy",
     };
     const OFFLINE = { error: "network_error",
         message: "Could not reach the server. Make sure the app is running and try again." };
@@ -286,6 +287,7 @@
             </tr>`).join("");
         const body = $("body2");
         body.innerHTML = `
+            ${(p.warnings || []).map(w => `<p class="notice bad">${escapeHtml(w)}</p>`).join("")}
             <div class="stats">${stat(p.rows, "Rows")}${stat(p.columns, "Columns")}${stat(p.total_missing_cells, "Missing cells", p.total_missing_cells > 0)}</div>
             <div class="table-scroll tall" tabindex="0" role="region" aria-label="Columns">
                 <table><thead><tr><th>Column</th><th>Role</th><th>Type</th><th>Missing</th><th>Unique</th></tr></thead>
@@ -355,18 +357,18 @@
             const m = vn[k].values_normalized || 0;
             if (m) { merged += m; cols++; }
         }
-        const notes = [];
+        const notes = (data.warnings || []).map(escapeHtml);
         if (merged) notes.push(`<strong>${plural(merged, "spelling")}</strong> merged across ${plural(cols, "column")}.`);
         const ag = r.age_group;
         if (ag) {
             const used = (ag.ranges || []).filter(x => x.rows).length;
-            notes.push(`Added <code>age_group</code>: <strong>${plural(ag.matched_rows, "row")}</strong> grouped by
+            notes.push(`Added <code>${escapeHtml(ag.column)}</code>: <strong>${plural(ag.matched_rows, "row")}</strong> grouped by
                 <code>${escapeHtml(ag.source)}</code> into ${plural(used, "range")}${ag.unmatched_rows
                 ? `; <strong>${Amel.format(ag.unmatched_rows)}</strong> unmatched (<code>${
                     escapeHtml(ag.out_value == null ? "null" : ag.out_value)}</code>)` : ""}.`);
         }
         const gc = r.age_gender_group;
-        if (gc) notes.push(`Added <code>age_gender_group</code> from <code>${escapeHtml(gc.gender_source)}</code> and
+        if (gc) notes.push(`Added <code>${escapeHtml(gc.column)}</code> from <code>${escapeHtml(gc.gender_source)}</code> and
             <code>${escapeHtml(gc.age_source)}</code>: ${["Woman", "Girl", "Man", "Boy"]
                 .map(k => `${Amel.format(gc.counts[k])} ${k}`).join(", ")},
             ${Amel.format(gc.unknown_rows)} Unknown.`);

@@ -176,6 +176,8 @@ class _UnionFind:
 
 
 def _linked(a, b, key_a, key_b, threshold):
+    if re.findall(r"\d+", str(a)) != re.findall(r"\d+", str(b)):
+        return False                   # "Zone 1" and "Zone 2" are never one thing
     if key_a and key_a == key_b and min(len(key_a), len(key_b)) >= 2:
         return True
     la, lb = _ascii_lower(a), _ascii_lower(b)
@@ -227,6 +229,11 @@ def cluster_values(counts, *, threshold=0.90, max_block=500):
         if len(members) < 2:
             continue
         members.sort(key=lambda v: (-counts[v], -len(str(v)), str(v)))
+        # similar to the canonical spelling itself, not merely to a neighbour
+        members = [v for v in members if v == members[0]
+                   or _linked(members[0], v, keys[members[0]], keys[v], threshold)]
+        if len(members) < 2:
+            continue
         clusters.append({
             "canonical": members[0],
             "members": [(v, counts[v]) for v in members],
