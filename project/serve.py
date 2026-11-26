@@ -1,4 +1,6 @@
-"""Serve the app over HTTPS:  ``python serve.py``
+"""Serve the app:  ``python serve.py``
+
+``HTTPS=off`` serves plain HTTP (fine while it listens on this PC only).
 
 Uses ``TLS_CERT`` / ``TLS_KEY`` when set (a certificate from your organisation).
 Otherwise it makes a self-signed certificate in ``TLS_DIR`` for localhost plus
@@ -72,12 +74,14 @@ def certificate(folder, names):
 
 
 def main():
-    cert, key = os.environ.get("TLS_CERT"), os.environ.get("TLS_KEY")
-    if not (cert and key):
-        cert, key = certificate(Path(os.environ.get("TLS_DIR") or ROOT / "data" / "tls"),
-                                subject_names(os.environ.get("HTTPS_HOSTS") or ""))
-    uvicorn.run("main:app", host=os.environ.get("HTTPS_BIND") or "127.0.0.1", port=PORT,
-                ssl_certfile=str(cert), ssl_keyfile=str(key),
+    tls = {}
+    if (os.environ.get("HTTPS") or "on").lower() not in ("off", "0", "false", "no"):
+        cert, key = os.environ.get("TLS_CERT"), os.environ.get("TLS_KEY")
+        if not (cert and key):
+            cert, key = certificate(Path(os.environ.get("TLS_DIR") or ROOT / "data" / "tls"),
+                                    subject_names(os.environ.get("HTTPS_HOSTS") or ""))
+        tls = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+    uvicorn.run("main:app", host=os.environ.get("HTTPS_BIND") or "127.0.0.1", port=PORT, **tls,
                 proxy_headers=False,       # nothing in front of it to trust
                 access_log=False,          # app/logs.py logs requests, without file names
                 server_header=False, backlog=2048, timeout_keep_alive=15,

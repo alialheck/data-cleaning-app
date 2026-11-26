@@ -26,14 +26,15 @@ uvicorn main:app --reload --port 8002   # http://localhost:8002, this PC only
 Full stack with the async `/jobs` layer (Redis + API + Celery workers):
 
 ```bash
-docker compose up -d --build            # https://localhost:8443
+docker compose up -d --build            # http://localhost:8090
 ```
 
-The app makes its own HTTPS certificate, so browsers warn until it is trusted
-(or set `TLS_CERT` / `TLS_KEY` to one from your organisation). To trust it, run
-`docker compose cp api:/app/rules/tls/cert.pem amel-cert.crt` and import it into
-"Trusted Root Certification Authorities". Only this PC can connect until
-`BIND_ADDRESS=0.0.0.0` and `HTTPS_HOSTS` are set in `.env`.
+Only this PC can connect, over plain HTTP. To let other PCs connect, set
+`BIND_ADDRESS=0.0.0.0`, `HTTPS=on` and `HTTPS_HOSTS` in `.env` so passwords are
+encrypted. The app then makes its own certificate, and browsers warn until it is
+trusted (or set `TLS_CERT` / `TLS_KEY` to one from your organisation). To trust it,
+run `docker compose cp api:/app/rules/tls/cert.pem amel-cert.crt` and import it
+into "Trusted Root Certification Authorities".
 
 ## Accounts
 

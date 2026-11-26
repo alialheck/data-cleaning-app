@@ -1,4 +1,4 @@
-# Shared image for the API and the Celery workers.
+﻿# Shared image for the API and the Celery workers.
 # Build context is the repo root (it needs both project/ and templates/).
 FROM python:3.12-slim
 
@@ -22,7 +22,7 @@ COPY dataset/ /app/dataset/
 RUN mkdir -p /app/uploads /app/data/output /app/dataset
 
 WORKDIR /app/project
-EXPOSE 8443
+EXPOSE 8000
 
 # Default process is the API; docker-compose overrides `command` for the worker.
 ENV HTTPS_BIND=0.0.0.0

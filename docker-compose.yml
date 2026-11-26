@@ -40,13 +40,15 @@ services:
 
   api:
     build: .
-    command: python serve.py                     # HTTPS on 8443
+    command: python serve.py                     # http://localhost:8090
     init: true
     mem_limit: ${API_MEMORY:-3g}
     stop_grace_period: 30s
     environment:
       <<: *app-env
       AUTH_DB: /app/rules/auth.db                # accounts (same named volume)
+      HTTPS: ${HTTPS:-off}                       # on = own certificate (browser warns)
+      HTTPS_PORT: 8000
       TLS_DIR: /app/rules/tls                    # HTTPS certificate (same volume)
       HTTPS_BIND: 0.0.0.0                        # inside the container only
       HTTPS_HOSTS: ${HTTPS_HOSTS:-}              # this PC's name / IP for other PCs
@@ -65,9 +67,9 @@ services:
       - ./dataset:/app/dataset:ro       # age-range reference file(s)
     ports:
       # this PC only; BIND_ADDRESS=0.0.0.0 in .env opens it to the network
-      - "${BIND_ADDRESS:-127.0.0.1}:8443:8443"
+      - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8090}:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import ssl,urllib.request as u;u.urlopen('https://127.0.0.1:8443/healthz',timeout=4,context=ssl._create_unverified_context())"]
+      test: ["CMD", "python", "-c", "import os,ssl,urllib.request as u;s='http' if os.environ['HTTPS'].lower() in ('off','0','false','no') else 'https';u.urlopen(s+'://127.0.0.1:8000/healthz',timeout=4,context=ssl._create_unverified_context())"]
       interval: 15s
       timeout: 6s
       retries: 4
