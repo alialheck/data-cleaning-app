@@ -10,13 +10,15 @@ from fastapi import APIRouter, Body, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse
 
+from app import datasets
+from app.cache import cache, engine_version
 from app.etl import learning, rule_store
 from app.etl.profile import profile_dataset
 from app.etl.rulesets import detect_ruleset
 from app.etl.selfcheck import PipelineError
 from app.groups import load_ranges
 from app.pipeline import PREVIEW_ROWS, OutputWriteError, age_reference, clean_file_to_outputs
-from app.reader import ALLOWED_EXTENSIONS, FileTooLarge, UnreadableFile, read_dataset
+from app.reader import ALLOWED_EXTENSIONS, FileTooLarge, UnreadableFile
 from app.routes.common import MyFiles, existing, run_heavy, templates
 from app.storage import (
     StorageError,
@@ -76,10 +78,13 @@ def space_for(ws: Workspace, size: int) -> None:
 
 
 def _look(path) -> dict:
-    """Read an upload once, to know that it is a table (in a worker process)."""
-    df, warnings = read_dataset(path)
+    """Read an upload once, to know that it is a table (in a worker process).
+    The parsed table is kept as Parquet, so profiling and cleaning do not parse
+    the file again."""
+    df, warnings, digest, _ = datasets.read(path)
     return {"rows": df.height, "columns": df.width, "warnings": warnings,
-            "preview_rows": min(df.height, PREVIEW_ROWS), "data": df.head(PREVIEW_ROWS).to_dicts()}
+            "preview_rows": min(df.height, PREVIEW_ROWS), "data": df.head(PREVIEW_ROWS).to_dicts(),
+            "fingerprint": digest, "schema": {c: str(t) for c, t in df.schema.items()}}
 
 
 @router.post("/upload")
@@ -100,16 +105,31 @@ async def upload_file(ws: MyFiles, file: UploadFile = File(...)):
             logger.exception("upload could not be read")
             raise HTTPException(400, "Could not read the file.") from None
         path = await run_in_threadpool(keep, ws, name, part)
+    digest, schema = seen.pop("fingerprint"), seen.pop("schema")
+    await run_in_threadpool(datasets.register, path, digest, None,
+                            {"rows": seen["rows"], "columns": seen["columns"], "schema": schema})
     return {"success": True, "filename": path.name, **seen}
 
 
 # --------------------------------------------------------------------------- #
 # profile
 # --------------------------------------------------------------------------- #
+PROFILE_TTL = 3600
+
+
 def _profile(path) -> dict:
-    df, warnings = read_dataset(path)
-    preset, options = detect_ruleset(df)
-    return {**profile_dataset(df, options), "preset": preset, "warnings": warnings}
+    """The profile of an upload: from the cache when this file (same fingerprint)
+    was profiled by this engine before, else from its Parquet copy."""
+    owner, known = datasets.owner_of(path), datasets.lookup(path)
+
+    def compute():
+        df, warnings, _ = datasets.load(path)
+        preset, options = detect_ruleset(df)
+        return {**profile_dataset(df, options), "preset": preset, "warnings": warnings}
+    if known is None:
+        return compute()
+    return cache.get_or_compute("profile", owner, [known["fingerprint"], engine_version()],
+                                compute, PROFILE_TTL)
 
 
 @router.get("/api/profile/{filename}")
@@ -195,7 +215,9 @@ def my_uploads(ws: MyFiles, limit: int = 50, offset: int = 0):
 @router.delete("/api/files/{filename}")
 def remove_upload(filename: str, ws: MyFiles):
     """Delete an upload and everything that was made from it."""
-    delete_file(ws, uploaded(ws, filename))
+    path = uploaded(ws, filename)
+    delete_file(ws, path)
+    datasets.forget(path)
     return {"success": True}
 
 

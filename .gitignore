@@ -24,6 +24,7 @@ data/output/*
 data/rules/
 data/auth/
 data/tls/
+data/parquet/
 
 # Unrelated local installs / backups (not part of the app)
 oracleJdk-26/
@@ -38,3 +39,4 @@ Thumbs.db
 
 # Claude Code local state
 .claude/
+data/sqlite-backup-*/

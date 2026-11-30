@@ -20,5 +20,7 @@ project/server.log
 data/rules/
 data/auth/
 data/tls/
+data/parquet/
 project/tests/
 project/*.log
+data/sqlite-backup-*/

@@ -20,7 +20,10 @@ The derived schema encodes what the pipeline promised:
   ``skip`` entry in ``fill_strategy``.  A column the pipeline deliberately left
   nulls in stays nullable;
 * **uniqueness** - identifier columns that really are fully distinct in the
-  output must be unique;
+  output must be unique; the business key found in a table of totals
+  (``report["dataset_shape"]["key"]``, e.g. year x age group x place) must
+  identify every row (a breach is reported as a constraint failure: those rows
+  are flagged, not removed);
 * **value constraints** - ``expected_categories`` -> ``Check.isin``;
   ``non_negative_columns`` / ``min_values`` / ``max_values`` -> ``Check.ge`` /
   ``Check.le`` / ``Check.in_range`` (numeric columns only);
@@ -46,6 +49,8 @@ _NUMERIC_DTYPES = (
 _CONSTRAINT_PREFIXES = (
     "isin", "greater_than", "less_than", "in_range",
     "equal_to", "not_equal_to", "notin", "str_",
+    # one cell of a table of totals given twice: flagged and kept, like a range
+    "multiple_fields_uniqueness",
 )
 
 
@@ -188,6 +193,10 @@ def validate_cleaned_schema(df, options, report=None, *, id_like=None):
             "error": f"pandera is not available: {exc}",
         }
 
+    # the business key found in the data (a table of totals: one row per
+    # year x age group x place ...) must identify every row
+    key = [c for c in ((report or {}).get("dataset_shape") or {}).get("key") or []
+           if c in df.columns]
     try:
         specs = _build_column_specs(df, options, id_like)
         schema = DataFrameSchema(
@@ -202,6 +211,7 @@ def validate_cleaned_schema(df, options, report=None, *, id_like=None):
                 for column, spec in specs.items()
             },
             strict=False,
+            unique=key if len(key) > 1 else None,
         )
     except Exception as exc:  # noqa: BLE001
         return {

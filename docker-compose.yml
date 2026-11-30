@@ -18,11 +18,76 @@ x-app-env: &app-env
   JOB_STORE_URL: redis://redis:6379/2          # our own job + per-file records
   OLLAMA_URL: http://host.docker.internal:11434  # local AI on the host (GPU)
   OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:latest}
-  RULES_DB: /app/rules/rules.db                # learned-rule library
+  RULES_DB: /app/rules/rules.db                # SQLite copy (kept as the rollback point); locks folder
+  # PostgreSQL: the app role can read and write rows only (row-level security)
+  DATABASE_URL: postgresql+psycopg://cleaner_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}@postgres:5432/cleaner
+  DB_POOL_SIZE: 2                              # per process; the server allows 150
+  DB_MAX_OVERFLOW: 3
+  REDIS_CACHE_URL: redis://cache:6379/0        # the cache's own Redis, never the broker
+  CACHE_SECRET: ${CACHE_SECRET:?set CACHE_SECRET in .env}
+  PARQUET_DIR: /app/data/parquet               # parsed uploads (L4), per account
+  SANDBOX_SOCKET: /run/sandbox/sandbox.sock    # the only way to run AI-written code
+  CODE_RULES: ${CODE_RULES:-on}                # off = the AI never writes code
+  AI_PROVIDER: ${AI_PROVIDER:-ollama}          # openrouter also needs AI_ALLOW_CLOUD=yes
+  AI_ALLOW_CLOUD: ${AI_ALLOW_CLOUD:-no}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
   MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
   MALLOC_ARENA_MAX: 2                          # give memory back to the system
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=150", "-c", "shared_buffers=128MB",
+              "-c", "password_encryption=scram-sha-256"]
+    environment:
+      POSTGRES_USER: cleaner_admin                 # superuser: only the init script uses it
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: cleaner
+      OWNER_DB_PASSWORD: ${OWNER_DB_PASSWORD:?set OWNER_DB_PASSWORD in .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./docker/postgres-init.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+    mem_limit: 512m
+    # no ports: only the containers below can reach it
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "cleaner_admin", "-d", "cleaner"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Brings the schema to the newest migration as the owner role, then grants
+  # the app role its rows-only rights; ends.  The app starts after it.
+  migrate:
+    build: .
+    command: python -m app.dbmigrate upgrade
+    environment:
+      MIGRATION_DATABASE_URL: postgresql+psycopg://cleaner_owner:${OWNER_DB_PASSWORD}@postgres:5432/cleaner
+      APP_DB_ROLE: cleaner_app
+    volumes:
+      - rules-data:/app/rules:ro        # read-only: the SQLite files, for copy-sqlite
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # The cache's own Redis: evicts the least used entries when full and keeps
+  # nothing on disk.  The broker below never evicts, so a full cache can never
+  # lose a queued task.
+  cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru",
+              "--save", "", "--appendonly", "no"]
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "200mb",
@@ -65,6 +130,7 @@ services:
       - ./uploads:/app/uploads          # api writes the uploads here...
       - ./data:/app/data                # ...and serves cleaned files from here
       - ./dataset:/app/dataset:ro       # age-range reference file(s)
+      - sandbox-socket:/run/sandbox     # talks to the sandbox; nothing else is shared
     ports:
       # this PC only; BIND_ADDRESS=0.0.0.0 in .env opens it to the network
       - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8090}:8000"
@@ -77,6 +143,10 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   worker:
@@ -94,11 +164,47 @@ services:
       - rules-data:/app/rules           # shared by api + worker, survives rebuilds
       - ./uploads:/app/uploads          # same mounts as the api, so a worker
       - ./data:/app/data                # sees the uploaded files and writes back
+      - sandbox-socket:/run/sandbox
     depends_on:
       redis:
         condition: service_healthy
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Runs AI-written cleaning functions, and nothing else.  No network, no
+  # secrets (none of the app's environment), read-only files, an unprivileged
+  # user, no capabilities, few processes, little memory.  It sees only the
+  # socket volume: no uploads, no outputs, no rule or account database.
+  # Without it the app works as before; code rules are just skipped.
+  sandbox:
+    build: .
+    command: python -m app.sandbox
+    init: true
+    user: "65534:65534"
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      SANDBOX_SOCKET: /run/sandbox/sandbox.sock
+    volumes:
+      - sandbox-socket:/run/sandbox
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.sandbox", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
 volumes:
+  pg-data:
   redis-data:
   rules-data:
+  sandbox-socket:

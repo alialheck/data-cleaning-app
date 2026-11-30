@@ -15,7 +15,7 @@ audit, changelog, changes, and report files for every input.
 
 ## Quick start
 
-Just the API (no extra services needed — `/jobs` will 503 until Redis is up):
+Just the API, with SQLite files and a memory-only cache (`/jobs` returns 503 until Redis is up):
 
 ```bash
 pip install -r project/requirements.txt
@@ -23,11 +23,20 @@ cd project
 uvicorn main:app --reload --port 8002   # http://localhost:8002, this PC only
 ```
 
-Full stack with the async `/jobs` layer (Redis + API + Celery workers):
+The full stack: PostgreSQL, the migration step, a Redis for the cache and one for
+Celery, the API, workers and the sandbox. First set `POSTGRES_PASSWORD`,
+`OWNER_DB_PASSWORD`, `APP_DB_PASSWORD` and `CACHE_SECRET` in `.env` (long random
+values), then:
 
 ```bash
 docker compose up -d --build            # http://localhost:8090
+# once, to bring data over from an earlier SQLite setup (it is checked table by table):
+docker compose stop api worker
+docker compose run --rm migrate python -m app.dbmigrate copy-sqlite --rules /app/rules/rules.db --auth /app/rules/auth.db
+docker compose up -d
 ```
+
+Rolling back and the measurements: see AUDIT.md, section 8.
 
 Only this PC can connect, over plain HTTP. To let other PCs connect, set
 `BIND_ADDRESS=0.0.0.0`, `HTTPS=on` and `HTTPS_HOSTS` in `.env` so passwords are
@@ -51,11 +60,31 @@ results. The administrator cannot open other people's files.
 ## Learned rules (local AI)
 
 Issues the engine cannot handle (units, spelled-out numbers, foreign month names,
-two-script categories) are queued for a local Ollama model
-(`ollama pull gemma3`). It proposes parameters for a fixed set of rule kinds,
-never code. Proposals are tested in a subprocess, then stored with versions in
-SQLite (`RULES_DB`). Only reversible unit rules activate by themselves; the rest
-wait at `/rules`. Approved rules run before profiling with no AI call.
+two-script categories, numbers written in a format it cannot read) are queued for
+a local Ollama model (`ollama pull gemma3`). Known answers, reference tables and
+the rule library are checked first; the AI is the last resort, and each answer is
+cached.
+
+Every proposal goes through **candidate → testing → approved → active**, or ends
+**rejected** with its test results. Active rules that keep failing are
+**quarantined**; replaced versions are **deprecated** and can be rolled back.
+Only reversible unit rules activate by themselves; the rest wait at `/rules`, which
+also shows failed candidates, quarantined rules and AI activity.
+
+For numbers the engine cannot read (`number_format`), the AI is first asked twice
+for the expected value of each example: only identical answers count. Then it
+writes a rule from trusted operations. Only if that fails does it write a Python
+function. A failure is sent back with the failed tests, at most `AI_FIX_ATTEMPTS`
+times per stage. Each candidate must pass about 15 tests: schema (Pydantic), static
+analysis, isolated run, expected outputs, regression, new values of the same shape,
+property tests, idempotency, Pandera integrity, performance and the full pipeline.
+At run time a result is used only when it has the same digits and sign as the
+original.
+
+AI-written code runs only in the `sandbox` container: no network, no secrets,
+read-only files, an unprivileged user, and caps on memory and processes. Only the
+administrator can activate it. Without the sandbox the app works as before, and
+code rules are skipped.
 
 A rule belongs to the person whose file raised the question and changes only that
 person's files. They can offer a generic rule to everyone; the administrator sees
@@ -87,6 +116,11 @@ lines without file names.
 | `project/app/auth.py`, `jobs.py`, `tasks.py` | accounts, job registry, Celery tasks |
 | `project/app/etl/clean.py`, `etl/phases/` | the cleaning engine, phase by phase |
 | `project/app/etl/rules.py`, `rule_store.py`, `learning.py` | learned rules |
+| `project/app/etl/operations.py`, `synthesis.py` | trusted operations; propose, test and retry a rule |
+| `project/app/codecheck.py`, `sandbox.py`, `sandbox_child.py` | checking and running AI-written code (sandbox container) |
+| `project/app/etl/shape.py` | records or a table of totals (business key, periods) |
+| `project/app/db.py`, `models.py`, `migrations/`, `dbmigrate.py` | database layer (PostgreSQL / SQLite), schema, migrations, SQLite → PostgreSQL copy |
+| `project/app/cache.py`, `datasets.py` | memory + Redis cache; dataset registry and Parquet copies |
 | `templates/` | pages |
 
 ## Tests (no infrastructure needed)

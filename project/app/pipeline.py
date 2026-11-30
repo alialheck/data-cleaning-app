@@ -1,16 +1,24 @@
 """One file through the whole pipeline - shared by the HTTP layer and the workers:
 
-    read -> detect ruleset -> clean (polars) -> validate (pandera) -> write
+    cache? -> read (Parquet copy) -> detect ruleset -> clean (polars, cached
+    rule list) -> validate (pandera) -> write -> cache the result
+
+A clean is reused only when nothing it depends on changed: the file (its
+SHA-256), the options, the rule library (its stamp), the engine's own code -
+and its output files are still exactly the ones it wrote.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 import polars as pl
 
+from app import datasets
+from app.cache import MISS, cache, engine_version
 from app.config import DATASET_DIR, OUTPUT_DIR
 from app.etl import learning, rule_store
 from app.etl.clean import PipelineError, clean_dataset
@@ -88,7 +96,8 @@ def _clean_with_rules(df: pl.DataFrame, options: dict, use_rules: bool, owner: s
     """clean_dataset with the rule library.  If the pipeline's self-check fails
     only when learned rules are on, clean without them and count it against
     those rules - a learned rule can never make a file uncleanable."""
-    rules = _quietly("load rules", rule_store.active_rules, owner, default=[]) if use_rules else []
+    rules = (_quietly("load rules", rule_store.cached_active_rules, owner, default=[])
+             if use_rules else [])
     opts = {**options, "learned_rules": rules, "detect_unknown_issues": True}
     try:
         result = clean_dataset(df, opts)
@@ -100,10 +109,65 @@ def _clean_with_rules(df: pl.DataFrame, options: dict, use_rules: bool, owner: s
         hit = sorted({a["rule_id"] for a in probe["learned_rules"]["applied"]})
         _quietly("record a failure", rule_store.record_failure, hit, str(exc)[:500])
         result[1]["learned_rules"]["rolled_back"] = hit
-    broken = [f["rule_id"] for f in result[1]["learned_rules"]["failures"]]
+    broken = [f["rule_id"] for f in result[1]["learned_rules"]["failures"] if not f.get("skipped")]
     if broken:
         _quietly("record a failure", rule_store.record_failure, broken, "raised while applying")
     return result
+
+
+_WHY = {
+    "number_affix": "removed the unit {unit!r} so the column holds numbers",
+    "number_words": "spelled-out numbers written as digits",
+    "date_months": "month names the date reader did not know, written in English",
+    "category": "one spelling per category (the one the column already uses)",
+    "correction": "your own correction for this column",
+    "number_format": "numbers written in a format the engine could not read, as plain "
+                     "numbers (same digits)",
+}
+
+
+def learning_summary(report, mode, queued, outcomes=()):
+    """What the rule library did for this file, in words (report["learning"])."""
+    applied = report["learned_rules"]["applied"]
+    issues = report["unknown_issues"]
+    learned = [o for o in outcomes if o.get("status") in ("active", "approved")]
+    return {
+        "mode": mode,
+        "rules_applied": len(applied),
+        "cells_changed_by_rules": sum(a["cells"] for a in applied),
+        "applied": [{"rule_id": a["rule_id"], "version": a["version"], "kind": a["kind"],
+                     "column": a["column"], "cells": a["cells"],
+                     "why": _WHY.get(a["kind"], a["kind"]).format(unit=a.get("unit_removed"))}
+                    for a in applied],
+        "skipped": [f for f in report["learned_rules"]["failures"] if f.get("skipped")],
+        "rolled_back": report["learned_rules"].get("rolled_back", []),
+        "unknown_issues": len(issues),
+        "issues": [{"kind": i["kind"], "column": i["column"], "values": len(i["values"])}
+                   for i in issues],
+        "queued_for_ai": queued,
+        "learned_now": [{"rule_id": o.get("rule_id"), "status": o["status"],
+                         "stage": o.get("stage")} for o in learned],
+        "unresolved": len(issues) - len(learned),
+        "note": ("Problems the rules could not solve were sent for learning; new rules "
+                 "wait on the Rules page." if queued and mode == "background" else
+                 "Problems seen before were not sent again." if issues and not queued
+                 else ""),
+    }
+
+
+CLEAN_TTL = 24 * 3600
+
+
+def _signature(folder: Path, names: dict) -> dict | None:
+    """Size and modification time of each output file (None if one is missing)."""
+    out = {}
+    for name in names.values():
+        try:
+            st = (folder / name).stat()
+        except OSError:
+            return None
+        out[name] = [st.st_size, st.st_mtime_ns]
+    return out
 
 
 def _write(df: pl.DataFrame, path: Path) -> None:
@@ -121,7 +185,27 @@ def clean_file_to_outputs(file_location, options=None, ws: Workspace | None = No
     output_dir = ws.outputs if ws else OUTPUT_DIR
     options, use_rules, mode = _split_learning(options)
     options = _resolve_age_groups(options, ws)
-    df, warnings = read_dataset(path)
+    started = time.perf_counter()
+    known = _quietly("look up the dataset", datasets.lookup, path) if ws else None
+    stamp = _quietly("read the rule stamp", rule_store.stamp, owner) if use_rules else 0
+    key = ([known["fingerprint"], options, use_rules, mode, stamp, engine_version(), path.name]
+           if known and stamp is not None else None)
+    if key is not None:
+        hit = cache.get("clean", owner, key)
+        if hit is not MISS and _signature(output_dir, hit["names"]) == hit["files"]:
+            payload = hit["payload"]
+            report = {**payload["report"], "cache": {"hit": True}}
+            _quietly("record the run", rule_store.record_run, path.name,
+                     report["learned_rules"]["applied"], report["learning"]["unknown_issues"], 0,
+                     owner=owner, rows_before=report["rows_before"], rows_after=report["rows_after"],
+                     values_changed=report["values_changed_total"], dataset_id=known["id"],
+                     seconds=round(time.perf_counter() - started, 3), cached=True)
+            return {**payload, "report": report,
+                    "learning": {**payload["learning"], "queued_for_ai": 0}}
+    if ws:
+        df, warnings, info = datasets.load(path)
+    else:
+        (df, warnings), info = read_dataset(path), {}
     ruleset, preset = detect_ruleset(df)
     options = merge_options(preset, options)
 
@@ -129,16 +213,13 @@ def clean_file_to_outputs(file_location, options=None, ws: Workspace | None = No
     unknown = len(report["unknown_issues"])
     new_issues = 0 if mode == "off" else _quietly(
         "queue issues", rule_store.submit_issues, report["unknown_issues"], owner, default=0)
+    outcomes = []
     if new_issues and mode == "inline":
         outcomes = learning.process_open_issues(limit=10, owner=owner)
         if use_rules and any(o["status"] == "active" for o in outcomes):
             cleaned, report, audit, changes = _clean_with_rules(df, options, use_rules, owner)
+    report["learning"] = learning_summary(report, mode, new_issues, outcomes)
     applied = report["learned_rules"]["applied"]
-    report["learning"] = {
-        "mode": mode, "rules_applied": len(applied),
-        "cells_changed_by_rules": sum(a["cells"] for a in applied),
-        "unknown_issues": unknown, "queued_for_ai": new_issues,
-    }
     report["ruleset"] = ruleset
     report["read_warnings"] = warnings
 
@@ -163,12 +244,19 @@ def clean_file_to_outputs(file_location, options=None, ws: Workspace | None = No
         raise OutputWriteError(str(exc)) from exc
     _quietly("record the run", rule_store.record_run, path.name, applied, unknown, new_issues,
              owner=owner, rows_before=report["rows_before"], rows_after=report["rows_after"],
-             values_changed=report["values_changed_total"])
-    return {
+             values_changed=report["values_changed_total"], dataset_id=info.get("dataset_id"),
+             seconds=round(time.perf_counter() - started, 3))
+    result = {
         **names, "report": report, "validation": report.get("validation"),
         "schema_validation": report.get("schema_validation"), "learning": report["learning"],
         "warnings": warnings, "preview": cleaned.head(10).to_dicts(),
     }
+    if key is not None and not outcomes:
+        files = _signature(output_dir, names)
+        if files:
+            cache.set("clean", owner, key, {"payload": result, "names": names, "files": files},
+                      CLEAN_TTL)
+    return result
 
 
 def summarize_result(source_name: str, result: dict) -> dict:

@@ -18,8 +18,10 @@ COPY project/ /app/project/
 COPY templates/ /app/templates/
 COPY dataset/ /app/dataset/
 
-# Runtime dirs (docker-compose also bind-mounts these).
-RUN mkdir -p /app/uploads /app/data/output /app/dataset
+# Runtime dirs (docker-compose also bind-mounts these).  /run/sandbox seeds the
+# socket volume, owned by the unprivileged user the sandbox runs as.
+RUN mkdir -p /app/uploads /app/data/output /app/dataset /run/sandbox \
+    && chown 65534:65534 /run/sandbox && chmod 700 /run/sandbox
 
 WORKDIR /app/project
 EXPOSE 8000

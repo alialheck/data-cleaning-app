@@ -13,7 +13,7 @@ import threading
 
 import polars as pl
 import pytest
-from conftest import PROJECT, TMP, Person
+from conftest import PROJECT, TMP, Person, new_library, sqlite_only
 
 from app import pipeline
 from app.config import OUTPUT_DIR, UPLOAD_DIR
@@ -78,7 +78,7 @@ def two_scripts():
 
 def pending():
     return [(r, v) for r in store.list_rules() for v in r["versions"]
-            if v["status"] == "pending"]
+            if v["status"] == "approved"]
 
 
 def raises(fn, *a, error=ValueError):
@@ -170,7 +170,7 @@ def test_rejection_and_disagreement_are_remembered():
     calls = c.calls
     run(two_scripts())
     assert c.calls == calls and not pending()
-    os.environ["RULES_DB"] = str(TMP / "rules_flaky" / "rules.db")
+    new_library("rules_flaky")
     c = fresh(flaky=True)
     run(two_scripts())
     assert not pending()
@@ -275,6 +275,7 @@ def test_ai_outage_keeps_issue_and_cleaning_works():
     assert store.stats()["active_rules"] == 1 and store.stats()["open_issues"] == 0
 
 
+@sqlite_only
 def test_library_corruption_does_not_block_cleaning():
     fresh()
     bad = TMP / "corrupt.db"
@@ -470,6 +471,7 @@ def test_own_choice_wins_over_a_shared_rule():
     assert set(out["gender"]) == {"M", "Female", "Male"}
 
 
+@sqlite_only
 def test_old_shared_database_is_migrated():
     import json
     import sqlite3
@@ -539,5 +541,7 @@ def test_concurrent_updates_keep_one_consistent_rule():
     rules = store.active_rules("a" * 16)
     assert not errors and len(rules) == 1
     assert rules[0]["spec"]["map"] == {f"wrong{i}": "right" for i in range(24)}
-    versions = [v["version"] for v in store.list_rules("a" * 16)[0]["versions"]]
+    versions = [v["version"] for v in store.get_rule(rules[0]["id"])["versions"]]
     assert sorted(versions) == list(range(1, 25))
+    listed = store.list_rules("a" * 16)[0]            # the listing stays small
+    assert listed["versions_total"] == 24 and len(listed["versions"]) == store.VERSIONS_SHOWN

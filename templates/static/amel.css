@@ -333,6 +333,15 @@ code { padding: 1px 8px; border-radius: 8px; background: var(--blue-50); color: 
 .rules .card p { margin: 6px 0; overflow-wrap: anywhere; }
 .rules .card .btn { margin: 10px 8px 0 0; }
 .rules .wrap { overflow-x: auto; margin: 12px 0; }
+.rules .state { display: inline-block; margin-inline-start: 8px; padding: 2px 10px; border-radius: 99px; background: var(--shade-blue); color: var(--link); font-size: 13px; font-weight: 700; vertical-align: middle; }
+.rules .state.warn { background: var(--shade-red); color: var(--red-text); }
+.rules details { margin: 8px 0; }
+.rules summary { cursor: pointer; color: var(--link); font-size: 15px; font-weight: 600; }
+.rules .tests { margin: 8px 0 0; padding: 0; list-style: none; font-size: 14px; }
+.rules .tests li { padding: 3px 0; overflow-wrap: anywhere; }
+.rules .tests .fail { color: var(--red-text); font-weight: 600; }
+.rules pre.code { max-height: 340px; overflow: auto; margin: 10px 0; padding: 14px 16px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line); font: 13px/1.5 ui-monospace, Consolas, monospace; white-space: pre; direction: ltr; text-align: left; }
+.rules .risk { color: var(--red-text); font-weight: 600; }
 .rules td, .rules th { padding: 8px 12px; text-align: start; }
 .rules th { color: var(--muted); font-size: 14px; font-weight: 600; }
 .rules td:has(bdi) { white-space: normal; font-weight: 600; }

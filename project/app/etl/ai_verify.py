@@ -100,48 +100,15 @@ def _ai_folder():
     return rule_store.db_path().parent        # the folder every process shares
 
 
-class OllamaClient:
-    def __init__(self, model=None, timeout=None):
-        self.model = model or os.environ.get("OLLAMA_MODEL") or DEFAULT_MODEL
-        if "cloud" in self.model.lower():
-            raise ValueError("cloud-hosted models are not allowed (local only)")
-        self.url = _local_url(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434")
-        self.timeout = float(timeout or os.environ.get("OLLAMA_TIMEOUT") or 120)
-        self.last_seconds = 0.0
+class _ChatModel:
+    """What every provider offers: ``chat_json`` (one schema-constrained reply)
+    and, built on it, ``map_values``."""
 
-    def chat_json(self, system, user, schema, *, seed=1):
-        """One schema-constrained reply as a Python object.
+    model = ""
+    last_seconds = 0.0
 
-        At most ``AI_CONCURRENCY`` calls run at a time, over all processes; after
-        an outage the model is left alone for ``AI_RETRY_SECONDS``, so a broken
-        model costs one timeout and not one per file.
-        """
-        global _down_until
-        if time.monotonic() < _down_until:
-            raise VerifierUnavailable("Ollama was unavailable a moment ago")
-        body = json.dumps({
-            "model": self.model, "stream": False, "format": schema,
-            "keep_alive": "5m",
-            "options": {"temperature": 0, "seed": seed, "num_ctx": 4096,
-                        "num_predict": 2048},
-            "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": user}],
-        }).encode("utf-8")
-        with slot(_ai_folder(), "ai", AI_CONCURRENCY, AI_WAIT_SECONDS) as free:
-            if not free:
-                raise VerifierUnavailable("the local AI is busy")
-            started = time.perf_counter()
-            try:
-                request = urllib.request.Request(
-                    self.url + "/api/chat", body, {"Content-Type": "application/json"})
-                with _opener.open(request, timeout=self.timeout) as resp:
-                    reply = json.load(resp)
-            except Exception as exc:              # down / model missing / timeout
-                _down_until = time.monotonic() + AI_RETRY_SECONDS
-                raise VerifierUnavailable(f"Ollama call failed ({exc})") from exc
-        self.last_seconds = round(time.perf_counter() - started, 2)
-        # malformed output is the model's fault, not an outage -> ValueError
-        return json.loads(reply["message"]["content"])
+    def chat_json(self, system, user, schema, *, seed=1):  # pragma: no cover - abstract
+        raise NotImplementedError
 
     def map_values(self, system, prompt, values, allowed=None, *, seed=1):
         """{value: result} for exactly the given values.  Answers are keyed by
@@ -165,6 +132,90 @@ class OllamaClient:
                 raise ValueError("model skipped a value")
             out[value] = answer if not allowed or answer in allowed else "unknown"
         return out
+
+
+def _guarded_call(request, timeout):
+    """One model request under the shared concurrency slot and outage pause."""
+    global _down_until
+    if time.monotonic() < _down_until:
+        raise VerifierUnavailable("the AI was unavailable a moment ago")
+    with slot(_ai_folder(), "ai", AI_CONCURRENCY, AI_WAIT_SECONDS) as free:
+        if not free:
+            raise VerifierUnavailable("the AI is busy")
+        started = time.perf_counter()
+        try:
+            with _opener.open(request, timeout=timeout) as resp:
+                reply = json.load(resp)
+        except Exception as exc:              # down / model missing / timeout
+            _down_until = time.monotonic() + AI_RETRY_SECONDS
+            raise VerifierUnavailable(f"AI call failed ({exc})") from exc
+    return reply, round(time.perf_counter() - started, 2)
+
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+class OpenRouterClient(_ChatModel):
+    """A hosted model through OpenRouter.  Data LEAVES this machine, so it only
+    works when the administrator set all of: ``AI_PROVIDER=openrouter``,
+    ``AI_ALLOW_CLOUD=yes``, ``OPENROUTER_API_KEY`` and ``OPENROUTER_MODEL``.
+    What is sent is what the local model gets: anonymised numbers, category
+    words, never personal or identifier columns."""
+
+    def __init__(self, model=None, timeout=None):
+        if os.environ.get("AI_ALLOW_CLOUD", "").lower() != "yes":
+            raise ValueError("a hosted AI needs AI_ALLOW_CLOUD=yes (data leaves this machine)")
+        self.key = os.environ.get("OPENROUTER_API_KEY") or ""
+        self.model = model or os.environ.get("OPENROUTER_MODEL") or ""
+        if not self.key or not self.model:
+            raise ValueError("OPENROUTER_API_KEY and OPENROUTER_MODEL must be set")
+        self.timeout = float(timeout or os.environ.get("AI_TIMEOUT") or 120)
+        self.last_seconds = 0.0
+
+    def chat_json(self, system, user, schema, *, seed=1):
+        body = json.dumps({
+            "model": self.model, "temperature": 0, "seed": seed,
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "answer", "strict": True, "schema": schema}},
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }).encode("utf-8")
+        request = urllib.request.Request(OPENROUTER_URL, body, {
+            "Content-Type": "application/json", "Authorization": f"Bearer {self.key}",
+            "X-Title": "data-cleaner"})
+        reply, self.last_seconds = _guarded_call(request, self.timeout)
+        return json.loads(reply["choices"][0]["message"]["content"])
+
+
+class OllamaClient(_ChatModel):
+    def __init__(self, model=None, timeout=None):
+        self.model = model or os.environ.get("OLLAMA_MODEL") or DEFAULT_MODEL
+        if "cloud" in self.model.lower():
+            raise ValueError("cloud-hosted models are not allowed (local only)")
+        self.url = _local_url(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434")
+        self.timeout = float(timeout or os.environ.get("OLLAMA_TIMEOUT") or 120)
+        self.last_seconds = 0.0
+
+    def chat_json(self, system, user, schema, *, seed=1):
+        """One schema-constrained reply as a Python object.
+
+        At most ``AI_CONCURRENCY`` calls run at a time, over all processes; after
+        an outage the model is left alone for ``AI_RETRY_SECONDS``, so a broken
+        model costs one timeout and not one per file.
+        """
+        body = json.dumps({
+            "model": self.model, "stream": False, "format": schema,
+            "keep_alive": "5m",
+            "options": {"temperature": 0, "seed": seed, "num_ctx": 4096,
+                        "num_predict": 2048},
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            self.url + "/api/chat", body, {"Content-Type": "application/json"})
+        reply, self.last_seconds = _guarded_call(request, self.timeout)
+        # malformed output is the model's fault, not an outage -> ValueError
+        return json.loads(reply["message"]["content"])
 
 
 class OllamaVerifier:

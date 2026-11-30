@@ -46,17 +46,29 @@ def rules_page(request: Request):
     return templates.TemplateResponse(request, "rules.html")
 
 
+def _admin(request: Request) -> bool:
+    return request.state.user["role"] == "admin"
+
+
 @router.get("/api/rules")
 def list_rules(request: Request, limit: int = 50, offset: int = 0):
-    admin = request.state.user["role"] == "admin"
+    admin = _admin(request)
     return {"rules": rule_store.list_rules(_me(request), *_page(limit, offset)),
             "stats": rule_store.stats(_me(request)), "admin": admin,
-            "offers": rule_store.list_offers() if admin else []}
+            "offers": rule_store.list_offers() if admin else [],
+            # AI-written code of every account, without whose it is
+            "code_reviews": rule_store.code_reviews() if admin else []}
 
 
 @router.get("/api/rules/audit")
 def rules_audit(request: Request, limit: int = 100, offset: int = 0):
     return {"audit": rule_store.audit_log(_me(request), *_page(limit, offset, 500))}
+
+
+@router.get("/api/rules/activity")
+def rules_activity(request: Request, limit: int = 30):
+    """Recent AI requests, failed tests and rule failures (the dashboard)."""
+    return {"activity": rule_store.activity(_me(request), _page(limit, 0, 100)[0])}
 
 
 @router.post("/api/rules/learn")
@@ -77,7 +89,20 @@ async def approve_rule(request: Request, rule_id: int, version: int,
                        edits: dict[str, str] | None = Body(default=None, embed=True),
                        exclude: list[str] | None = Body(default=None, embed=True)):
     return await _tested(request, learning.approve, rule_id, version, edits=edits,
-                         exclude=exclude or [], owners=_owners(request))
+                         exclude=exclude or [], owners=_owners(request), admin=_admin(request))
+
+
+@router.post("/api/admin/code-rules/{rule_id}/versions/{version}/{decision}")
+async def decide_code_rule(request: Request, rule_id: int, version: int, decision: str):
+    """The administrator decides on AI-written code, whoever's data it came from."""
+    if not _admin(request) or decision not in ("approve", "reject"):
+        raise HTTPException(404, "Not Found")
+    if not any(r["id"] == rule_id and r["version"] == version
+               for r in rule_store.code_reviews(500)):
+        raise HTTPException(404, "no such code waiting for review")
+    if decision == "reject":
+        return await run_in_threadpool(_call, rule_store.reject, rule_id, version)
+    return await _tested(request, learning.approve, rule_id, version, admin=True)
 
 
 @router.post("/api/rules/{rule_id}/versions/{version}/reject")

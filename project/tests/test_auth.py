@@ -7,11 +7,11 @@ import sqlite3
 import threading
 import time
 
-from conftest import ADMIN, PASSWORD, TMP, Person
+from conftest import rows, sqlite_only, ADMIN, PASSWORD, TMP, Person
 from fastapi.testclient import TestClient
 
 import main
-from app import auth, sqlite
+from app import auth, db
 from app.storage import workspace
 
 
@@ -222,9 +222,9 @@ def test_admin_follows_configuration():
     c = client()
     assert post(c, "login", "boss", PASSWORD).status_code == 401
     assert post(c, "login", "boss", "987654321").status_code == 200
-    before = sqlite3.connect(os.environ["AUTH_DB"]).execute("SELECT password FROM users").fetchall()
+    before = rows("auth", "SELECT password FROM users")
     auth.sync_admin()
-    after = sqlite3.connect(os.environ["AUTH_DB"]).execute("SELECT password FROM users").fetchall()
+    after = rows("auth", "SELECT password FROM users")
     assert before == after and c.get("/groups").status_code == 200
 
 
@@ -239,6 +239,7 @@ def test_signed_in_user_can_clean_and_download():
     assert d.status_code == 200 and d.content
 
 
+@sqlite_only
 def test_old_accounts_get_a_private_folder():
     fresh()
     path = str(TMP / "old.db")
@@ -250,7 +251,7 @@ def test_old_accounts_get_a_private_folder():
     con.close()
     os.environ["AUTH_DB"] = path
     auth.pending_count()
-    sqlite._ready.clear()                    # a restart must not change them
+    db.dispose_all()                         # a restart must not change them
     before = sqlite3.connect(path).execute("SELECT folder FROM users").fetchall()
     auth.pending_count()
     assert sqlite3.connect(path).execute("SELECT folder FROM users").fetchall() == before

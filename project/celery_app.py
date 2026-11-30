@@ -17,7 +17,7 @@ parallelism across files).
 import os
 
 from celery import Celery
-from celery.signals import setup_logging
+from celery.signals import setup_logging, worker_process_init
 
 from app import logs
 from app.config import REDIS_TIMEOUT
@@ -64,3 +64,11 @@ celery_app.conf.update(
 @setup_logging.connect
 def _json_logs(**_kwargs):
     logs.setup()
+
+
+@worker_process_init.connect
+def _fresh_connections(**_):
+    """A forked worker must not share its parent's pooled database connections."""
+    from app import db
+
+    db.dispose_all()

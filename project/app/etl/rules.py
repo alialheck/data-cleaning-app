@@ -11,9 +11,14 @@ vectorized Polars expressions.  Nothing a model writes is ever executed.
     date_months     {"map": {"آذار": "March"}}        "5 آذار 2024"   -> "05 March 2024"
     category        {"map": {"ذكر": "Male"}}          one spelling per category
     correction      {"map": {"Beruit": "Beirut"}}     a user's own fix, per column
+    number_format   {"ops": [...]} | {"code": "..."}  numbers the engine cannot
+                    | {"map": {...}}                  read -> plain numbers
 
 Every kind has a precondition that is re-checked on each dataset, so a rule
-learned from one file cannot fire on a column it does not fit.
+learned from one file cannot fire on a column it does not fit.  The one
+exception to "never code" is a number_format ``code`` rule: it is written by the
+AI, approved by the administrator, and runs only in the sandbox container
+(``app.sandbox``) - never in this process.  See ``app.etl.operations``.
 """
 
 from __future__ import annotations
@@ -28,7 +33,10 @@ import polars as pl
 
 from app.etl.values import _CODE_NAME_RE, _ID_NAME_RE
 
-KINDS = ("correction", "number_affix", "number_words", "date_months", "category")
+KINDS = ("correction", "number_affix", "number_words", "date_months", "category",
+         "number_format")
+NUMBER_SHARE = 0.6           # a column is "numbers" when this share already reads as one
+MAX_FORMAT_VALUES = 200      # distinct unreadable numbers per issue
 MONTHS = ("January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December")
 MAX_MAP = 2000
@@ -80,6 +88,14 @@ def validate_spec(kind, spec):
     """Strict whitelist check; returns a normalized copy or raises RuleError."""
     if kind not in KINDS or not isinstance(spec, dict):
         raise RuleError(f"unknown rule kind {kind!r}")
+
+    if kind == "number_format":
+        from app.etl.operations import validate_format_spec
+
+        try:
+            return validate_format_spec(spec)
+        except ValueError as exc:
+            raise RuleError(str(exc)) from None
 
     if kind == "number_affix":
         if set(spec) != {"affix", "side"} or spec["side"] not in ("prefix", "suffix"):
@@ -166,11 +182,42 @@ def _share(series, expr):
     return float(series.to_frame("v").select(expr.fill_null(False).mean()).item() or 0)
 
 
+def unreadable_numbers(series, strip_chars, junk_upper=()):
+    """``(share readable, distinct values the engine cannot read)`` for a text
+    column, judged exactly as the engine will (``_strip_numeric``)."""
+    from app.etl.values import _strip_numeric
+
+    data = series.drop_nulls()
+    if junk_upper:
+        data = data.filter(~data.str.strip_chars().str.to_uppercase().is_in(list(junk_upper)))
+    if data.len() == 0:
+        return 0.0, []
+    distinct = data.unique()
+    readable = _strip_numeric(distinct, strip_chars).cast(pl.Float64, strict=False).is_not_null()
+    good = set(distinct.filter(readable).to_list())
+    share = float(data.is_in(list(good)).mean()) if good else 0.0
+    bad = distinct.filter(~readable & distinct.str.contains(r"\d|[٠-٩۰-۹]"))
+    return share, sorted(bad.to_list())[:MAX_DISTINCT]
+
+
 def _rewrite(series, rule, junk_upper, strip_chars):
     """New Series for one column, or None when the rule does not fit it."""
     kind, spec = rule["kind"], rule["spec"]
     non_null = series.drop_nulls()
     v = pl.col("v")
+
+    if kind == "number_format":
+        from app.etl.operations import convert
+
+        if non_null.len() < MIN_ROWS:
+            return None
+        share, bad = unreadable_numbers(series, strip_chars, junk_upper)
+        if share < NUMBER_SHARE or not bad:
+            return None
+        mapping = convert(bad, spec)          # code: in the sandbox only
+        if not mapping:
+            return None
+        return series.replace(mapping)
 
     if kind == "number_affix":
         affix = spec["affix"]
@@ -252,8 +299,9 @@ def apply_rules(df, rules, *, protected=(), junk_upper=(), strip_chars="",
                        or _personal(column))
         for rule in rules:
             kind = rule["kind"]
-            if kind == "correction":
-                if rule["scope"] != correction_scope(column):
+            if kind in ("correction", "number_format"):
+                if rule["scope"] != correction_scope(column) or (
+                        kind == "number_format" and id_like):
                     continue
             elif id_like or (kind == "category"
                              and rule["scope"] != column_scope(column)):
@@ -274,8 +322,12 @@ def apply_rules(df, rules, *, protected=(), junk_upper=(), strip_chars="",
                 if not n:
                     continue
             except Exception as exc:  # noqa: BLE001 - a bad rule must not stop a run
+                from app.sandbox import SandboxUnavailable
+
                 failures.append({"rule_id": rule.get("id"), "column": column,
-                                 "error": f"{type(exc).__name__}: {exc}"})
+                                 "error": f"{type(exc).__name__}: {exc}",
+                                 # not the rule's fault: it is not held against it
+                                 "skipped": isinstance(exc, SandboxUnavailable)})
                 continue
             if kind == "correction":
                 locked[column] = changed
@@ -375,6 +427,18 @@ def detect_issues(df, roles, *, protected=(), junk_upper=(), strip_chars=""):
                         uniform=uniform))
                 continue
 
+        # numbers written in a way the engine cannot read: they would become blanks
+        share, bad = unreadable_numbers(df[column], strip_chars, junk_upper)
+        if share >= NUMBER_SHARE and 0 < len(bad) <= MAX_FORMAT_VALUES:
+            seen = dict(counts.select("v", "len").iter_rows())
+            readable = [x for x, _ in counts.select("v", "len").rows()
+                        if x not in set(bad)][:8]
+            issues.append(_issue(
+                "number_format", correction_scope(column), column,
+                [(x, seen.get(x, 0)) for x in bad],
+                readable_examples=readable, readable_share=round(share, 3),
+                column_name=basic_normalize(column)))
+
         # words standing where numbers should be
         if total(pl.col("plain")) >= 0.5 * rows:
             words = counts.filter(
@@ -429,6 +493,9 @@ def run_rule_tests(kind, scope, column, spec):
     def check(name, passed, detail=""):
         results.append({"test": name, "passed": bool(passed), "detail": str(detail)})
 
+    if kind == "number_format":            # tested by app.etl.synthesis instead
+        check("spec_whitelist", False, "number_format rules have their own tests")
+        return results
     try:
         spec = validate_spec(kind, spec)
         check("spec_whitelist", True)

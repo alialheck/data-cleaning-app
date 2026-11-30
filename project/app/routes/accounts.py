@@ -7,7 +7,8 @@ import shutil
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from app import auth, config, jobs, limits
+from app import auth, config, db, jobs, limits
+from app.cache import cache
 from app.etl import rule_store
 from app.routes.common import templates
 
@@ -107,4 +108,8 @@ def health():
         "accounts_waiting": ok(auth.pending_count),
         "ai_questions_open": ok(rule_store.open_issue_count),
         "disk_free_mb": shutil.disk_usage(config.UPLOAD_DIR).free // 1024 ** 2,
+        # this process's view: hit rates per kind of entry, L1 size, Redis on/off
+        "cache": ok(cache.stats),
+        "database": ok(lambda: {"backend": db.engine("rules").dialect.name,
+                                "pool": db.engine("rules").pool.status()}),
     }

@@ -56,7 +56,7 @@ def _find_key(df, candidates):
     (one cell given twice with different figures), not a reason to miss the grid.
     """
     n = df.height
-    allowed = n // 100
+    allowed = max(2, n // 100)          # rows; one cell given twice is two rows
     cards = {c: df[c].n_unique() for c in candidates}
     usable = sorted((c for c in candidates if 2 <= cards[c] <= n // 2), key=cards.get)
     usable = usable[:MAX_CANDIDATES]

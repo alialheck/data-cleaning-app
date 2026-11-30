@@ -1,7 +1,10 @@
 """Turns an unknown issue into a validated rule.
 
     known decision? -> deterministic reference? -> local AI (two passes)
-        -> sandbox tests -> auto-approve (reversible only) or human review
+        -> candidate -> tests in a separate process -> auto-approve (reversible
+        only) or human review
+    numbers the engine cannot read (number_format): see app.etl.synthesis -
+        trusted operations first, AI-written code (sandbox only) second
 
 Everything learned here belongs to the account whose data raised the question
 (see rule_store).  Approval policy: a rule is activated without a person only
@@ -22,7 +25,7 @@ import threading
 import time
 
 from app.etl import rule_store as store
-from app.etl.ai_verify import OllamaClient, VerifierUnavailable
+from app.etl.ai_verify import OllamaClient, OpenRouterClient, VerifierUnavailable
 from app.etl.rules import (
     MAX_ISSUE_VALUES,
     MONTHS,
@@ -60,6 +63,10 @@ _PROMPTS = {
                     "time, money or temperature (kg, كغ, km, سنة, USD). multiplier = "
                     "thousand, million, ألف. code = a label, size, grade, floor, room or "
                     "reference. unknown = none of these.",
+    "number_format": "Column {column!r} holds numbers. Write each value as a plain number: "
+                     "digits, an optional leading '-', '.' as the decimal mark, no thousands "
+                     "separators, every digit kept in order. Use 'unknown' if a value is not "
+                     "exactly one number or its format is ambiguous.",
 }
 
 
@@ -91,6 +98,8 @@ def _ask_twice(issue, values, client):
         [client.model, system, prompt, allowed, sorted(values)],
         ensure_ascii=False).encode("utf-8")).hexdigest()
     passes = store.cached_answer(question)
+    if passes is not None:
+        store.log(issue["owner"], "ai_cache_hit", kind=kind, column=issue["column"])
     if passes is None:
         passes = []
         for seed in (1, 2):
@@ -129,26 +138,71 @@ def _reference_map(issue):
     return out
 
 
+_APPLIES = {
+    "number_affix": "every value of the column carries this one unit, numbers unchanged",
+    "number_words": "most values are already numbers; only listed words are replaced",
+    "date_months": "most values are dates; only the listed month words are replaced",
+    "category": "same kind of column; only to a spelling the column already uses",
+    "correction": "this column name only",
+}
+
+
 def _register(issue, spec, *, source, confidence, auto, values):
-    ok, tests = sandbox_validate(issue["kind"], issue["scope"], issue["column"], spec)
-    if not ok:
-        store.decide(issue["owner"], issue["kind"], issue["scope"], values, "rejected")
-        store.log(issue["owner"], "validation_failed", kind=issue["kind"], spec=spec,
-                  tests=[t for t in tests if not t["passed"]])
+    """candidate -> testing -> active (reversible, auto) / approved / rejected."""
+    kind, scope, owner = issue["kind"], issue["scope"], issue["owner"]
+    try:
+        spec = validate_spec(kind, spec)
+    except RuleError as exc:
+        store.decide(owner, kind, scope, values, "rejected")
+        store.log(owner, "validation_failed", kind=kind, reason=f"schema: {exc}")
         return {"status": "invalid"}
-    rule_id, status = store.register(
-        issue["kind"], issue["scope"], issue["column"], spec, source=source,
-        confidence=confidence, auto_approve=auto, owner=issue["owner"],
-        evidence={"tests": [t["test"] for t in tests], "column": issue["column"],
+    rule_id, version = store.add_candidate(
+        kind, scope, issue["column"], spec, source=source, confidence=confidence,
+        owner=owner, applicability={"scope": scope, "dtypes": ["String"],
+                                    "preconditions": [_APPLIES.get(kind, "")]},
+        evidence={"column": issue["column"],
                   "rows": {i["value"]: i["rows"] for i in issue["values"]
                            if i["value"] in values},
                   **({} if auto else {"delta": True})})
-    return {"status": status, "rule_id": rule_id}
+    store.set_status(rule_id, version, "testing")
+    ok, tests = sandbox_validate(kind, scope, issue["column"], spec)
+    if not ok:
+        store.set_status(rule_id, version, "rejected", tests=tests, reason="tests failed")
+        store.decide(owner, kind, scope, values, "rejected")
+        return {"status": "invalid", "rule_id": rule_id}
+    if auto:
+        store.activate_candidate(rule_id, version, tests=tests)
+        return {"status": "active", "rule_id": rule_id}
+    store.set_status(rule_id, version, "approved", tests=tests)
+    return {"status": "approved", "rule_id": rule_id}
+
+
+def _resolve_number_format(issue, client):
+    """Independent expected answers first (two passes, anonymised), then a rule."""
+    from app.etl.operations import same_number
+    from app.etl.synthesis import cipher_for, synthesize
+
+    cipher = cipher_for(issue)
+    real = [i["value"] for i in issue["values"]][:MAX_ISSUE_VALUES]
+    hidden = {cipher.hide(v): v for v in real}
+    agreed, _ = _ask_twice(issue, list(hidden), client)
+    expected = {hidden[h]: cipher.reveal(n) for h, n in agreed.items()
+                if same_number(h, n.strip())}
+    if len(expected) < 2:
+        store.decide(issue["owner"], issue["kind"], issue["scope"], real, "kept")
+        return [{"status": "no_answer"}]
+    outcome = synthesize({**issue, "values": [i for i in issue["values"] if i["value"] in real]},
+                         expected, client)
+    store.decide(issue["owner"], issue["kind"], issue["scope"], real,
+                 "pending" if outcome["status"] == "approved" else "kept")
+    return [outcome]
 
 
 def resolve_issue(issue, client):
     """Resolve one claimed issue.  Raises VerifierUnavailable if the AI is down."""
     kind, scope, outcomes = issue["kind"], issue["scope"], []
+    if kind == "number_format":
+        return _resolve_number_format(issue, client), False
 
     if kind == "category":
         known = _reference_map(issue)
@@ -190,11 +244,19 @@ def resolve_issue(issue, client):
     return outcomes, bool(rest)
 
 
+def make_client():
+    """The configured model: local Ollama (default), or OpenRouter only when the
+    administrator explicitly allowed data to leave this machine."""
+    if os.environ.get("AI_PROVIDER", "ollama").lower() == "openrouter":
+        return OpenRouterClient()
+    return OllamaClient()
+
+
 def process_open_issues(limit=100, client=None, owner=None):
     """Work through the queue (one owner's, or everybody's).  Safe to call from
     several processes at once: each issue is claimed by exactly one, and the model
     itself admits only as many calls as the hardware can take."""
-    client = client or OllamaClient()
+    client = client or make_client()
     done = []
     # one pass over the whole queue at a time is enough, whichever process runs it
     with _process_lock, slot(store.db_path().parent, "learning", 1, wait=1) as mine:
@@ -249,15 +311,28 @@ def start_background():
 # --------------------------------------------------------------------------- #
 # people
 # --------------------------------------------------------------------------- #
-def approve(rule_id, version, *, edits=None, exclude=(), owners=None):
-    """Approve a pending version, optionally fixing or dropping entries.  The
-    edited rule goes through the sandbox again before it can become active."""
+def approve(rule_id, version, *, edits=None, exclude=(), owners=None, admin=False):
+    """Activate a version that passed its tests, optionally fixing or dropping
+    entries.  The rule is tested again first (edited or not).  AI-written code
+    is high risk: only the administrator can activate it."""
     rule = store.get_rule(rule_id, owners)
     pending = next((v for v in (rule or {}).get("versions", [])
-                    if v["version"] == version and v["status"] == "pending"), None)
+                    if v["version"] == version and v["status"] == "approved"), None)
     if pending is None:
-        raise RuleError("no such pending version")
+        raise RuleError("no such version waiting for review")
     spec, edits, rejected = pending["spec"], dict(edits or {}), []
+    if rule["kind"] == "number_format":
+        from app.etl.synthesis import retest
+
+        if edits or exclude:
+            raise RuleError("this rule can only be approved or rejected as a whole")
+        if "code" in spec and not admin:
+            raise RuleError("AI-written code must be approved by the administrator")
+        ok, tests = retest(rule, pending)
+        if not ok:
+            raise RuleError("validation failed: " + "; ".join(
+                f"{t['test']} {t['detail']}" for t in tests if not t["passed"]))
+        return store.approve(rule_id, version, spec, owners=owners, tests=tests)
     if rule["kind"] == "number_affix":
         if edits or exclude:
             raise RuleError("a unit rule can only be approved or rejected")
@@ -274,7 +349,7 @@ def approve(rule_id, version, *, edits=None, exclude=(), owners=None):
         raise RuleError("validation failed: " + "; ".join(
             f"{t['test']} {t['detail']}" for t in tests if not t["passed"]))
     return store.approve(rule_id, version, spec, rejected=rejected,
-                         corrected=len(edits), owners=owners)
+                         corrected=len(edits), owners=owners, tests=tests)
 
 
 def approve_offer(offer_id):

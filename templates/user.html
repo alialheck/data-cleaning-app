@@ -359,6 +359,17 @@
         }
         const notes = (data.warnings || []).map(escapeHtml);
         if (merged) notes.push(`<strong>${plural(merged, "spelling")}</strong> merged across ${plural(cols, "column")}.`);
+        // what the learned-rule library did for this file
+        const lr = data.learning || r.learning || {};
+        if (lr.rules_applied) {
+            const why = [...new Set((lr.applied || []).map(a => `${a.column}: ${a.why}`))];
+            notes.push(`<strong>${plural(lr.rules_applied, "learned rule")}</strong> applied
+                (${why.map(escapeHtml).join("; ")}).`);
+        }
+        if (lr.queued_for_ai) notes.push(`${plural(lr.queued_for_ai, "problem")} the rules could not
+            solve went for learning. New rules wait for you on the <a href="/rules">Rules page</a>.`);
+        if ((lr.skipped || []).length) notes.push(`Some learned rules were skipped because the
+            sandbox that runs them is not available. Your data was left as it was.`);
         // whole periods that copy an earlier one, grouped by the period they copy
         const copies = {};
         for (const p of r.repeated_periods || []) {

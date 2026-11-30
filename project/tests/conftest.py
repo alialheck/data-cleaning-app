@@ -14,18 +14,57 @@ TMP = Path(tempfile.mkdtemp(prefix="data-cleaner-tests-"))
 ADMIN, PASSWORD = "boss", "local-Test-pass-1"
 os.environ.update(
     AI_LEARNING="off", RULES_DB=str(TMP / "rules.db"), AUTH_DB=str(TMP / "auth.db"),
-    UPLOAD_DIR=str(TMP / "up"), OUTPUT_DIR=str(TMP / "out"), LOG_LEVEL="CRITICAL",
-    ADMIN_USERNAME=ADMIN, ADMIN_PASSWORD=PASSWORD, HEAVY_PROCESSES="0", RATE_PER_MINUTE="0")
+    UPLOAD_DIR=str(TMP / "up"), OUTPUT_DIR=str(TMP / "out"), PARQUET_DIR=str(TMP / "parquet"),
+    LOG_LEVEL="CRITICAL",
+    ADMIN_USERNAME=ADMIN, ADMIN_PASSWORD=PASSWORD, HEAVY_PROCESSES="0", RATE_PER_MINUTE="0",
+    # AI-written code runs in a child process here; in Docker, in the sandbox container
+    SANDBOX_LOCAL="1")
+
+# The same suite on PostgreSQL:  TEST_DATABASE_URL (the app's restricted role,
+# so row-level security is exercised) + TEST_DATABASE_OWNER_URL (migrations,
+# emptying the tables between tests).
+PG_URL, PG_OWNER = os.environ.get("TEST_DATABASE_URL"), os.environ.get("TEST_DATABASE_OWNER_URL")
+if PG_URL:
+    os.environ["DATABASE_URL"] = PG_URL
 
 import fakeredis  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import main  # noqa: E402
-from app import auth, jobs  # noqa: E402
+from app import auth, db, jobs  # noqa: E402
 from celery_app import celery_app  # noqa: E402
 
 _numbers = itertools.count(1)
+sqlite_only = pytest.mark.skipif(bool(PG_URL), reason="tests the SQLite files themselves")
+
+
+def rows(area, sql, params=()):
+    """Rows straight from the database, whichever it is (system context)."""
+    with db.transaction(area, write=False) as con:
+        return [tuple(r.values()) for r in con.execute(sql, params).fetchall()]
+
+
+if PG_URL:
+    import sqlalchemy as sa
+
+    from app import dbmigrate, models
+
+    _owner = sa.create_engine(PG_OWNER)
+    with _owner.connect() as c:
+        dbmigrate.reset(c)                      # a clean schema for this test run
+        dbmigrate.upgrade_and_grant(c, sa.engine.make_url(PG_URL).username)
+        c.commit()
+    _TABLES = ", ".join(t.name for t in reversed(models.Base.metadata.sorted_tables))
+
+
+def new_library(name):
+    """An empty rule library and account store in the middle of a test."""
+    os.environ["RULES_DB"] = str(TMP / name / "rules.db")
+    if PG_URL:
+        with _owner.connect() as c:
+            c.execute(sa.text(f"TRUNCATE {_TABLES} RESTART IDENTITY CASCADE"))
+            c.commit()
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +73,11 @@ def isolated(monkeypatch):
     n = next(_numbers)
     monkeypatch.setenv("RULES_DB", str(TMP / f"rules{n}" / "rules.db"))
     monkeypatch.setenv("AUTH_DB", str(TMP / f"auth{n}.db"))
+    if PG_URL:
+        monkeypatch.setenv("DATABASE_URL", PG_URL)
+        with _owner.connect() as c:
+            c.execute(sa.text(f"TRUNCATE {_TABLES} RESTART IDENTITY CASCADE"))
+            c.commit()
     monkeypatch.setenv("ADMIN_PASSWORD", PASSWORD)
     monkeypatch.setenv("AI_LEARNING", "off")
     # as in production: a task failure is recorded on the job, not raised

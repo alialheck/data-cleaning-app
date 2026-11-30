@@ -1,4 +1,4 @@
-"""Accounts, access requests and sessions (SQLite, standard library only).
+"""Accounts, access requests and sessions (PostgreSQL, or SQLite in development).
 
 * The admin comes from ``ADMIN_USERNAME`` / ``ADMIN_PASSWORD`` (environment or
   the git-ignored ``.env``), applied at every start - edit and restart to change.
@@ -29,7 +29,7 @@ from starlette.responses import JSONResponse, RedirectResponse
 
 from app import limits
 from app.config import LOGIN_FAILURES_PER_ADDRESS, REQUESTS_PER_ADDRESS, ROOT
-from app.sqlite import transaction
+from app.db import register_legacy_upgrade, rowid, transaction
 
 logger = logging.getLogger("data_cleaning_app")
 
@@ -90,15 +90,19 @@ def _new_folder():
     return secrets.token_hex(8)
 
 
-def _prepare(con):
+def _legacy(con):
+    """A SQLite file made before Alembic: bring it to the baseline revision."""
     con.executescript(_SCHEMA)
     con.execute("BEGIN IMMEDIATE")
     _add_folders(con)
     con.execute("COMMIT")
 
 
+register_legacy_upgrade("auth", _legacy)
+
+
 def _tx(write=True):
-    return transaction(db_path(), _prepare, write=write)
+    return transaction("auth", write=write)
 
 
 # --------------------------------------------------------------------------- #
@@ -190,7 +194,7 @@ def _limit(con, key, maximum):
 def _attempt(con, *keys):
     now = time.time()
     con.execute("DELETE FROM attempts WHERE at<?", (now - WINDOW,))
-    con.executemany("INSERT INTO attempts VALUES (?,?)", [(k, now) for k in keys])
+    con.executemany("INSERT INTO attempts(key, at) VALUES (?,?)", [(k, now) for k in keys])
 
 
 def login(username, password, address):
@@ -219,14 +223,14 @@ def login(username, password, address):
     token, now = secrets.token_urlsafe(32), time.time()
     with _tx() as con:
         con.execute("DELETE FROM sessions WHERE expires<?", (now,))
-        con.execute("INSERT INTO sessions VALUES (?,?,?)",
+        con.execute("INSERT INTO sessions(token, user_id, expires) VALUES (?,?,?)",
                     (_token_hash(token), user["id"], now + SESSION_SECONDS))
         con.execute("UPDATE users SET last_login=? WHERE id=?", (now, user["id"]))
         # a success was not a wrong guess: it must not count against the address,
         # which many people can share
         con.execute("DELETE FROM attempts WHERE key=?", (account,))
-        con.execute("DELETE FROM attempts WHERE rowid=(SELECT MAX(rowid) FROM attempts "
-                    "WHERE key=?)", (source,))
+        con.execute(f"DELETE FROM attempts WHERE {rowid(con)}=(SELECT MAX({rowid(con)}) "
+                    "FROM attempts WHERE key=?)", (source,))
     return token
 
 
@@ -246,8 +250,9 @@ def request_access(username, password, address):
         if pending >= MAX_PENDING:
             raise AuthError(429, "There are too many open requests. Please try again later.")
         added = con.execute(
-            "INSERT OR IGNORE INTO users(username, password, created, folder) "
-            "VALUES (?,?,?,?)", (name, hashed, time.time(), _new_folder())).rowcount
+            "INSERT INTO users(username, password, created, folder) "
+            "VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+            (name, hashed, time.time(), _new_folder())).rowcount
     if not added:
         raise AuthError(409, "That username is already taken.")
 

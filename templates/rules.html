@@ -5,7 +5,7 @@
 
 {% block hero %}
 <h1 data-anim="hero">Learned rules</h1>
-<p data-anim="hero">These rules are yours and only change your own files. Proposals change nothing until you approve them. Check every row: the AI can be wrong.</p>
+<p data-anim="hero">These rules are yours and only change your own files. A new rule is tested first and changes nothing until it is approved. Check every row: the AI can be wrong.</p>
 {% endblock %}
 
 {% block content %}
@@ -14,11 +14,16 @@
     <div id="stats" class="stats" data-anim="rise"><div class="stat"><div class="l">Loading…</div></div></div>
     <div data-anim="rise">
         <h2>Waiting for review</h2><div id="pending"></div>
+        <div id="codeBox" hidden><h2>AI-written code from all accounts</h2>
+            <p class="muted">Only you can activate these. The code runs only in the sandbox, which has no network and no secrets. Whose data it came from is not shown.</p>
+            <div id="code"></div></div>
         <div id="offersBox" hidden><h2>Offered to everyone</h2><div id="offers"></div></div>
         <h2>Library</h2><div id="library"></div>
         <p><button id="prev" class="btn small line" type="button">Previous</button>
            <button id="next" class="btn small line" type="button">Next</button>
            <button id="retry" class="btn small line" type="button">Retry queued issues</button></p>
+        <h2>Failed and quarantined</h2><div id="failed"></div>
+        <h2>AI activity</h2><div id="activity"></div>
         <h2>Teach a correction</h2>
         <form id="teach" class="card">
             <label>Column <input type="text" name="column" required maxlength="200" dir="auto"></label>
@@ -35,6 +40,10 @@
   // all data is inserted with textContent / value, never as HTML
   const $ = id => document.getElementById(id), PAGE = 50;
   let offset = 0, admin = false;
+  const STATE = { candidate: "Candidate", testing: "Testing", approved: "Passed tests · waiting for review",
+    active: "Active", quarantined: "Quarantined", deprecated: "Switched off", rejected: "Rejected" };
+  const KIND = { number_affix: "unit", number_words: "number words", date_months: "month names",
+    category: "category spelling", correction: "correction", number_format: "number format" };
   function el(tag, text, props) {
     const e = document.createElement(tag);
     if (text !== undefined) e.textContent = text;
@@ -58,15 +67,47 @@
     };
     return b;
   }
-  const title = r => `#${r.id} ${r.kind.replace("_", " ")} · column "${r.column}"`;
+  const when = t => t ? new Date(t * 1000).toLocaleString() : "never";
+  const title = r => `#${r.id} ${KIND[r.kind] || r.kind} · column "${r.column ?? r.scope}"`;
+  function badge(state) {
+    return el("span", STATE[state] || state, { className: "state" + (["quarantined", "rejected"].includes(state) ? " warn" : "") });
+  }
+  function testList(tests, open) {
+    if (!tests || !tests.length) return el("span");
+    const failed = tests.filter(t => !t.passed).length, d = el("details");
+    d.open = !!open;
+    d.append(el("summary", failed ? `Tests: ${failed} of ${tests.length} failed` : `Tests: all ${tests.length} passed`));
+    const ul = el("ul", undefined, { className: "tests" });
+    tests.forEach(t => ul.append(el("li", `${t.passed ? "✓" : "✗"} ${t.test.replaceAll("_", " ")}${t.detail ? " — " + t.detail : ""}`,
+      { className: t.passed ? "" : "fail" })));
+    d.append(ul);
+    return d;
+  }
+  function ruleBody(spec) {
+    if (spec.code) {
+      const box = el("div");
+      box.append(el("p", "Written by the AI. It runs only in the sandbox, and only on values the engine cannot read; a result is used only if it is the same number.", { className: "risk" }),
+        el("pre", spec.code, { className: "code" }));
+      return box;
+    }
+    if (spec.ops) return el("p", "Steps: " + spec.ops.map(o => Object.entries(o).map(([k, v]) => k === "op" ? v : `${k}=${JSON.stringify(v)}`).join(" ")).join(" → "));
+    if (spec.map) return el("p", Object.entries(spec.map).slice(0, 30).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; "));
+    return el("p", `${spec.side} "${spec.affix}"`);
+  }
+  function examples(v) {
+    const ex = (v.evidence || {}).examples || [];
+    if (!ex.length) return el("span");
+    return el("p", "Checked against (digits anonymised): " + ex.slice(0, 8).map(e => `${e.input} → ${e.expected}`).join(" ; "), { className: "muted" });
+  }
   function pendingCard(r, v) {
     const card = el("div", undefined, { className: "card" });
-    card.append(el("h3", `${title(r)} · v${v.version}`),
-      el("p", `Source: ${v.source} · agreement ${Math.round(v.confidence * 100)}%`, { className: "muted" }));
-    const inputs = [], rows = v.evidence.rows || {};
-    if (v.spec.map) {
+    const h = el("h3", `${title(r)} · v${v.version}`);
+    h.append(badge("approved"));
+    card.append(h, el("p", `Source: ${v.source} · agreement ${Math.round(v.confidence * 100)}%`, { className: "muted" }));
+    const inputs = [], rows = v.evidence.rows || {}, base = `/api/rules/${r.id}/versions/${v.version}`;
+    if (v.spec.map && r.kind !== "number_format") {
       const table = el("table"), head = el("tr");
-      ["Use", "Value", "Becomes", "Rows"].forEach(h => head.append(el("th", h)));
+      ["Use", "Value", "Becomes", "Rows"].forEach(x => head.append(el("th", x)));
       table.append(head);
       for (const [src, dst] of Object.entries(v.spec.map)) {
         const tr = el("tr"), use = el("input", undefined, { type: "checkbox", checked: true }),
@@ -81,64 +122,122 @@
       const wrap = el("div", undefined, { className: "wrap" });
       wrap.append(table);
       card.append(wrap);
-    } else {
+    } else if (r.kind === "number_affix") {
       card.append(el("p", `Remove the unit "${v.spec.affix}" so the column becomes numeric.`));
+    } else {
+      card.append(ruleBody(v.spec), examples(v));
     }
-    const base = `/api/rules/${r.id}/versions/${v.version}`;
-    card.append(action("Approve", "navy", () => {
-      const edits = {}, exclude = [];
-      inputs.forEach(i => {
-        if (!i.use.checked) exclude.push(i.src);
-        else if (i.to.value !== i.dst) edits[i.src] = i.to.value;
-      });
-      return api(base + "/approve", { edits, exclude });
-    }), action("Reject", "line bad", () => api(base + "/reject", {})));
+    card.append(testList(v.tests));
+    if (v.spec.code && !admin) {
+      card.append(el("p", "AI-written code: waiting for the administrator.", { className: "muted" }));
+    } else {
+      card.append(action("Approve", "navy", () => {
+        const edits = {}, exclude = [];
+        inputs.forEach(i => {
+          if (!i.use.checked) exclude.push(i.src);
+          else if (i.to.value !== i.dst) edits[i.src] = i.to.value;
+        });
+        return api(base + "/approve", { edits, exclude });
+      }));
+    }
+    card.append(action("Reject", "line bad", () => api(base + "/reject", {})));
+    return card;
+  }
+  function codeCard(c) {
+    const card = el("div", undefined, { className: "card" });
+    card.append(el("h3", `#${c.id} number format · ${c.scope} · v${c.version}`), ruleBody(c.spec),
+      el("p", "Checked against (digits anonymised): " + c.examples.slice(0, 8).map(e => `${e.input} → ${e.expected}`).join(" ; "), { className: "muted" }),
+      testList(c.tests),
+      action("Activate", "navy", () => api(`/api/admin/code-rules/${c.id}/versions/${c.version}/approve`, {})),
+      action("Reject", "line bad", () => api(`/api/admin/code-rules/${c.id}/versions/${c.version}/reject`, {})));
     return card;
   }
   function libraryCard(r) {
-    const act = r.versions.find(v => v.version === r.active_version);
-    const card = el("div", undefined, { className: "card" });
-    card.append(
-      el("h3", `${title(r)} · v${r.active_version}${r.enabled ? "" : " (disabled)"}${r.shared ? " · shared with everyone" : ""}`),
-      el("p", `Confidence ${Math.round(r.confidence * 100)}% · used ${r.successes} · failed ${r.failures} · corrected ${r.corrections} · ${act.source}`, { className: "muted" }),
-      el("p", act.spec.map
-        ? Object.entries(act.spec.map).slice(0, 30).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; ")
-        : `${act.spec.side} "${act.spec.affix}"`));
+    const act = r.versions.find(v => v.version === r.active_version) || r.versions[0];
+    const card = el("div", undefined, { className: "card" }), h = el("h3", `${title(r)} · v${r.active_version}${r.shared ? " · shared with everyone" : ""}`);
+    h.append(badge(r.state));
+    card.append(h,
+      el("p", `Confidence ${Math.round((r.confidence ?? 0) * 100)}% · reused ${r.successes} · failed ${r.failures} · corrected ${r.corrections} · last used ${when(r.last_used)} · ${act.source}`, { className: "muted" }),
+      ruleBody(act.spec), testList(act.tests));
+    if ((act.applicability || {}).preconditions) card.append(el("p", "Applies when: " + act.applicability.preconditions.filter(Boolean).join("; "), { className: "muted" }));
     if (r.offer) card.append(el("p", { pending: "Offered to everyone. Waiting for the administrator.",
       approved: "Shared with everyone.", rejected: "The administrator kept this rule private." }[r.offer], { className: "muted" }));
     if (r.shared && !admin) return card;
-    card.append(action(r.enabled ? "Disable" : "Enable", "line",
+    card.append(action(r.enabled ? "Switch off" : "Switch on", "line",
       () => api(`/api/rules/${r.id}/${r.enabled ? "disable" : "enable"}`, {})));
     if (r.can_offer && r.enabled && !r.offer) card.append(action("Offer to everyone", "line",
       () => api(`/api/rules/${r.id}/offer`, {})));
-    r.versions.filter(v => v.status === "superseded" && !v.evidence.delta).slice(0, 5).forEach(v =>
+    r.versions.filter(v => v.status === "deprecated" && !v.evidence.delta && v.version !== r.active_version).slice(0, 5).forEach(v =>
       card.append(action(`Roll back to v${v.version}`, "line", () => api(`/api/rules/${r.id}/rollback/${v.version}`, {}))));
     return card;
   }
-  function offerCard(o) {
-    const card = el("div", undefined, { className: "card" });
-    card.append(el("h3", `${o.kind.replace("_", " ")} · ${o.scope}`),
-      el("p", o.spec.map ? Object.entries(o.spec.map).map(([a, b]) => `⁨${a}⁩ → ⁨${b}⁩`).join(" ; ")
-        : `${o.spec.side} "${o.spec.affix}"`),
-      action("Share with everyone", "navy", () => api(`/api/admin/offers/${o.id}/approve`, {})),
-      action("Keep private", "line bad", () => api(`/api/admin/offers/${o.id}/reject`, {})));
-    return card;
+  function failedCards(rules) {
+    const out = [];
+    rules.filter(r => r.state === "quarantined").forEach(r => {
+      const card = el("div", undefined, { className: "card" }), h = el("h3", title(r));
+      h.append(badge("quarantined"));
+      card.append(h, el("p", `It failed on ${r.failures} file(s) and was switched off automatically. Nothing it did before is lost.`, { className: "muted" }),
+        action("Switch on again", "line", () => api(`/api/rules/${r.id}/enable`, {})));
+      out.push(card);
+    });
+    rules.flatMap(r => r.versions.filter(v => v.status === "rejected").map(v => [r, v])).slice(0, 15).forEach(([r, v]) => {
+      const card = el("div", undefined, { className: "card" }), h = el("h3", `${title(r)} · v${v.version}`);
+      h.append(badge("rejected"));
+      card.append(h, el("p", `Proposed by ${v.source}${v.evidence.stage ? ` (${v.evidence.stage}, attempt ${v.evidence.attempt})` : ""}`, { className: "muted" }),
+        ruleBody(v.spec), testList(v.tests, true));
+      out.push(card);
+    });
+    return out;
+  }
+  function activityTable(items) {
+    if (!items.length) return el("p", "No AI requests yet.", { className: "muted" });
+    const table = el("table"), head = el("tr");
+    ["When", "What", "Kind", "Details"].forEach(x => head.append(el("th", x)));
+    table.append(head);
+    const what = { ai_call: "AI request", ai_cache_hit: "answer reused (no AI)", validation_failed: "candidate failed tests",
+      failure: "rule failed on a file", suspended: "rule quarantined", rejected: "rejected", proposed: "proposed",
+      auto_approved: "activated (reversible)", approved: "approved", rolled_back: "rolled back" };
+    items.forEach(a => {
+      const d = a.detail || {}, tr = el("tr");
+      [when(a.created), what[a.action] || a.action, d.kind || "",
+       [d.stage, d.column, d.seconds != null ? `${d.seconds} s` : "", d.reason].filter(Boolean).join(" · ")]
+        .forEach(x => tr.append(el("td", String(x))));
+      table.append(tr);
+    });
+    const wrap = el("div", undefined, { className: "wrap" });
+    wrap.append(table);
+    return wrap;
   }
   async function load() {
-    const data = await api(`/api/rules?limit=${PAGE}&offset=${offset}`), s = data.stats;
+    const [data, act] = await Promise.all([api(`/api/rules?limit=${PAGE}&offset=${offset}`), api("/api/rules/activity?limit=25")]);
+    const s = data.stats;
     admin = data.admin;
     $("offersBox").hidden = !data.offers.length;
     $("offers").replaceChildren(...data.offers.map(offerCard));
+    $("codeBox").hidden = !data.code_reviews.length;
+    $("code").replaceChildren(...data.code_reviews.map(codeCard));
     $("stats").replaceChildren(...[["Active rules", s.active_rules], ["To review", s.pending],
-      ["Queued issues", s.open_issues], ["AI calls so far", s.ai_calls]].map(([k, v]) => {
-        const d = el("div", undefined, { className: "stat" });
+      ["Quarantined", s.quarantined, s.quarantined > 0], ["Failed candidates", s.rejected],
+      ["Times reused", s.times_reused], ["AI requests", s.ai_calls], ["Answers reused", s.ai_cache_hits],
+      ["AI time", `${s.ai_seconds} s`]].map(([k, v, warn]) => {
+        const d = el("div", undefined, { className: "stat" + (warn ? " alert" : "") });
         d.append(el("div", v, { className: "n" }), el("div", k, { className: "l" })); return d; }));
-    const pending = data.rules.flatMap(r => r.versions.filter(v => v.status === "pending").map(v => pendingCard(r, v)));
-    const library = data.rules.filter(r => r.active_version !== null).map(libraryCard);
+    const pending = data.rules.flatMap(r => r.versions.filter(v => v.status === "approved").map(v => pendingCard(r, v)));
+    const library = data.rules.filter(r => r.active_version !== null && r.state !== "quarantined").map(libraryCard);
+    const failed = failedCards(data.rules);
     $("pending").replaceChildren(...(pending.length ? pending : [el("p", "Nothing to review.", { className: "muted" })]));
     $("library").replaceChildren(...(library.length ? library : [el("p", "No rules yet.", { className: "muted" })]));
+    $("failed").replaceChildren(...(failed.length ? failed : [el("p", "Nothing has failed.", { className: "muted" })]));
+    $("activity").replaceChildren(activityTable(act.activity));
     $("prev").disabled = offset === 0;
     $("next").disabled = data.rules.length < PAGE;
+  }
+  function offerCard(o) {
+    const card = el("div", undefined, { className: "card" });
+    card.append(el("h3", `${KIND[o.kind] || o.kind} · ${o.scope}`), ruleBody(o.spec),
+      action("Share with everyone", "navy", () => api(`/api/admin/offers/${o.id}/approve`, {})),
+      action("Keep private", "line bad", () => api(`/api/admin/offers/${o.id}/reject`, {})));
+    return card;
   }
   const fail = e => { $("message").textContent = e.message; };
   const reload = () => load().catch(fail);
