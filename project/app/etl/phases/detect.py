@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import re
 
 import polars as pl
 
@@ -44,7 +45,14 @@ def _iqr_mad_bounds(series, k, interpolation):
     return med - k * scaled, med + k * scaled, "MAD"
 
 
-SKEWED = 2.0           # skewness above which a non-negative column is judged on a log scale
+# (column name, possible range): what the column means sets what it can hold
+_POSSIBLE = (
+    (re.compile(r"(^|_)age(_years|_yrs)?$", re.I), (0, 120)),
+    (re.compile(r"(^|_)(lat|latitude)$", re.I), (-90, 90)),
+    (re.compile(r"(^|_)(lon|lng|long|longitude)$", re.I), (-180, 180)),
+)
+
+SKEWED = 2.0          # skewness above which a non-negative column is judged on a log scale
 JUMP_FACTOR = 10.0     # a cell 10x above / below its own other periods
 JUMP_MIN_MEDIAN = 20   # small counts swing a lot: 0 -> 3 is not a jump
 _MAX_GROUP = 50        # bigger groups of look-alikes are a pattern, not a typo
@@ -295,6 +303,25 @@ def implausible_values(run: Run) -> None:
             df, mask, action=range_action,
             flag_name=f"flag_range_{column}",
             reason=f"{column}: outside allowed range ({pretty})",
+            step="ranges", dropped_frames=dropped_frames,
+            change_log=change_log, column=column, change_frames=change_frames,
+        )
+
+    # 4.3b Values no record can have: an age below 0 or above 120, a latitude
+    #      past the poles.  Known from the column's meaning, so flagged in every
+    #      dataset (a statistical fence catches only some of them).
+    for column in _data_columns(df):
+        if (column in bounds or column in id_like or not df[column].dtype.is_numeric()
+                or df[column].dtype == pl.Boolean):
+            continue
+        limits = next((lim for pattern, lim in _POSSIBLE if pattern.search(column)), None)
+        if limits is None:
+            continue
+        low, high = limits
+        df = _apply_row_rule(
+            df, (pl.col(column) < low) | (pl.col(column) > high), action="flag",
+            flag_name=f"flag_impossible_{column}",
+            reason=f"{column}: impossible value (outside {low} .. {high})",
             step="ranges", dropped_frames=dropped_frames,
             change_log=change_log, column=column, change_frames=change_frames,
         )

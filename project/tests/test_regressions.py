@@ -82,9 +82,11 @@ def test_mixed_decimal_styles_are_left_alone():
     ("phone,name", lambda i: f"{71000000 + i % 3 if i != 5 else ''},n{i}"),
     ("national_id,name", lambda i: f"{f'LB{i}X' if i != 5 else ''},n{i}"),
 ])
-def test_missing_identifiers_stay_unknown(boss, header, row):
+def test_missing_identifiers_stay_blank(boss, header, row):
+    """Never someone else's id, and never a shared "Unknown" that would join
+    every unknown customer to every other one."""
     out = boss.table("i.csv", csv(header, *(row(i) for i in ROWS)))
-    assert out[header.split(",")[0]][5] == "Unknown"
+    assert out[header.split(",")[0]][5] is None
 
 
 def test_pinned_integer_id_column(boss):
@@ -131,7 +133,8 @@ def test_existing_age_group_columns_are_kept(boss):
 def test_nan_and_infinity_give_a_valid_answer(boss):
     data = csv("name,score", *(f"n{i},{'NaN' if i == 3 else 'inf' if i == 4 else i + .5}" for i in ROWS))
     out = boss.table("nan.csv", data)
-    assert all(float(v) < 100 for v in out["score"])
+    assert all(float(v) < 100 for v in out["score"] if v is not None)
+    assert out["score"].null_count() == 2                   # NaN / inf: unknown, not made up
 
 
 def test_extra_values_in_a_row_are_reported(boss):

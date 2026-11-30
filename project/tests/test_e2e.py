@@ -79,11 +79,15 @@ def test_cafe_acceptance():
             assert not (vals == j).any(), (col, j)
     assert report["junk_nulled"], "expected ERROR/UNKNOWN tokens to be nulled"
 
-    # 100%-clean output
+    # nothing invented: a figure the row's other two determine is calculated,
+    # anything else stays blank (with a recorded reason) - text says "Unknown"
     nulls = {c: cleaned[c].null_count() for c in cleaned.columns if cleaned[c].null_count()}
-    assert not nulls, f"nulls remain: {nulls}"
+    assert set(nulls) <= {"quantity", "price_per_unit", "total_spent", "transaction_date"}, nulls
+    assert sum(report["recomputed_from_other_columns"].values()) > 0
+    whole = cleaned.drop_nulls(["quantity", "price_per_unit", "total_spent"])
+    assert (whole["quantity"] * whole["price_per_unit"] - whole["total_spent"]).abs().max() < 0.011
     assert report["self_check"]["passed"] is True
-    assert report["self_check"]["checks"]["no_nulls_remain"]["passed"]
+    assert report["self_check"]["checks"]["no_undocumented_nulls"]["passed"]
 
     # detection columns
     assert "flag_any" in cleaned.columns and "flag_count" in cleaned.columns
@@ -134,7 +138,9 @@ def test_route_round_trip(boss):
         assert boss.get("/download/" + res[key]).status_code == 200, key
     cl = pl.read_csv(boss.get("/download/" + res["filename"]).content, infer_schema_length=None, try_parse_dates=True)
     assert cl["quantity"].dtype == pl.Int64 and cl["transaction_date"].dtype == pl.Date
-    assert sum(cl[c].null_count() for c in cl.columns) == 0
+    # blanks only where a number or date was unknowable (never made up)
+    blank = {c for c in cl.columns if cl[c].null_count()}
+    assert blank <= {"quantity", "price_per_unit", "total_spent", "transaction_date"}, blank
 
 
 # --------------------------------------------------------------------------- #
@@ -160,9 +166,11 @@ def test_agnostic_unknown_schema():
     assert cleaned["joined"].dtype == pl.Date
     assert cleaned["opted_in"].dtype == pl.Int8
     assert cleaned["spend_eur"].dtype in _NUMERIC
-    assert sum(cleaned[c].null_count() for c in cleaned.columns) == 0
+    assert all(cleaned[c].null_count() == 0 for c in cleaned.columns
+               if cleaned[c].dtype == pl.String)                # text says "Unknown"
+    assert report["self_check"]["checks"]["no_undocumented_nulls"]["passed"]
     assert report["self_check"]["passed"]
-    print("  OK  agnostic: unknown schema profiled + cleaned with no config, 100%-clean")
+    print("  OK  agnostic: unknown schema profiled + cleaned with no config")
 
 
 # --------------------------------------------------------------------------- #
@@ -211,18 +219,17 @@ def test_performance_budget():
     elapsed = time.perf_counter() - t
     rate = big.height / elapsed
     assert report["self_check"]["passed"]
-    assert sum(report["missing_values_after"].values()) == 0
     # generous budget - the pre-fix pipeline did ~25k rows/s here
     assert rate > 120_000, f"only {rate:,.0f} rows/s ({elapsed:.2f}s for {big.height:,})"
     print(f"  OK  perf: {big.height:,} rows in {elapsed:.2f}s "
-          f"({rate:,.0f} rows/s), 100%-clean")
+          f"({rate:,.0f} rows/s)")
 
 
 # --------------------------------------------------------------------------- #
 # 6. pandera schema validation (auto-derived, advisory)
 # --------------------------------------------------------------------------- #
 def test_schema_validation():
-    # agnostic: a 100%-clean output must be fully schema-conformant
+    # agnostic: a cleaned output must be fully schema-conformant
     df = _make_dirty_cafe(2000)
     _, report, _, _ = clean_dataset(df)
     sv = report["schema_validation"]
@@ -233,7 +240,7 @@ def test_schema_validation():
     assert sc["transaction_id"]["dtype"] == "String"
     assert sc["transaction_id"]["unique"] is True           # identifier
     assert sc["quantity"]["dtype"] == "Int64"
-    assert sc["quantity"]["nullable"] is False              # impute_all covered it
+    assert sc["quantity"]["nullable"] is True               # an unknown count stays blank
     assert sc["transaction_date"]["dtype"] == "Date"
 
     # options-derived constraints: rows the pipeline *flags* (not removes) show

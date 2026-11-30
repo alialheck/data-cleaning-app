@@ -1,5 +1,7 @@
 """Phase 2 - cleaning: normalize text, make 'missing' explicit, profile."""
 
+import re
+
 import polars as pl
 
 from app.etl.roles import infer_column_roles
@@ -56,6 +58,41 @@ def normalize_text(run: Run) -> None:
     run.df = df
 
 
+# an error a program or spreadsheet wrote instead of a value: never data
+_ERROR_TOKENS = ["ERROR", "#ERROR", "#ERROR!", "#DIV/0!", "#VALUE!", "#NAME?", "#REF!",
+                 "#NUM!", "#NULL!", "#N/A"]
+_LOG_LEVELS = {"INFO", "WARN", "WARNING", "DEBUG", "TRACE", "FATAL", "CRITICAL", "NOTICE"}
+
+
+def _is_log_level(series: pl.Series) -> bool:
+    """In a log's level column, ERROR is a real value next to INFO / WARN."""
+    seen = set(series.drop_nulls().str.strip_chars().str.to_uppercase().unique().head(50).to_list())
+    return bool(seen & _LOG_LEVELS)
+
+
+def _shape(text: str) -> str:
+    return re.sub(r"\d", "9", re.sub(r"[a-z]", "a", re.sub(r"[A-Z]", "A", text)))
+
+
+def _real_value_tokens(series: pl.Series, tokens) -> list[str]:
+    """Missing-markers that are real values in this column.
+
+    "NA" is Namibia among two-letter country codes: when a column's values are
+    (almost) all distinct and share one shape, a token with that same shape is
+    one more code, not a gap."""
+    values = series.drop_nulls()
+    n = values.len()
+    if n < 20 or values.n_unique() < 0.9 * n:
+        return []
+    present = [t for t in values.filter(values.is_in(tokens)).unique().to_list()
+               if t.isalnum()]
+    if not present:
+        return []
+    shapes = (values.str.replace_all(r"[A-Z]", "A").str.replace_all(r"[a-z]", "a")
+              .str.replace_all(r"\d", "9"))
+    return sorted(t for t in present if (shapes == _shape(t)).mean() >= 0.9)
+
+
 def disguised_missing(run: Run) -> None:
     """2.2 Text that means 'missing' becomes a real null."""
     change_frames = run.change_frames
@@ -74,7 +111,16 @@ def disguised_missing(run: Run) -> None:
         )
         nulls_before = sum(df[c].null_count() for c in string_columns)
         for column in string_columns:
-            predicate = pl.col(column).is_in(tokens)
+            real = _real_value_tokens(df[column], tokens)
+            if real:
+                _log(change_log, step="missing_values",
+                     rule=f"{column}: {real} kept - a value of the same shape as the "
+                          "column's other (unique) codes, not a missing marker",
+                     action="skip", column=column)
+            predicate = pl.col(column).is_in([t for t in tokens if t not in real])
+            if not _is_log_level(df[column]):
+                predicate = predicate | pl.col(column).str.strip_chars().str.to_uppercase().is_in(
+                    _ERROR_TOKENS)
             if options["empty_to_null"]:
                 predicate = predicate | (
                     pl.col(column).str.len_chars() == 0

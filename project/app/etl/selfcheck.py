@@ -131,8 +131,9 @@ def _validate_result(df, original_rows, change_log, options, *,
 
     float_with_int = [
         c for c in data_cols
-        if df[c].dtype == pl.Float64 and df[c].null_count() == 0
+        if df[c].dtype == pl.Float64
         and df[c].drop_nulls().len()
+        and (df[c].drop_nulls().abs() < 2 ** 53).all()
         and (df[c].drop_nulls() == df[c].drop_nulls().round(0)).all()
     ]
     checks.append({

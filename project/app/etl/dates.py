@@ -169,6 +169,57 @@ def _repair_dm_swaps(series, result):
     return merged, n
 
 
+_TIMES = ("", " %H:%M", " %H:%M:%S", " %I:%M %p", "T%H:%M:%S")
+
+
+def _parse_remaining(series, won):
+    """Read the values the column's main format missed, one written shape at a time.
+
+    A column can mix "2024-04-06 08:45:03" with "06-04-2024" and "04/06/2024
+    08:45".  Each shape (digits -> 9) gets the format that reads most of its
+    values; a shape that two formats read equally well but differently (day
+    and month both <= 12 throughout) is left unread rather than guessed.
+    Already-read values are never changed.  Returns ``(series, n_read)``.
+    """
+    if won.dtype not in (pl.Date, pl.Datetime):
+        return won, 0
+    src = series.cast(pl.String).str.strip_chars()
+    frame = pl.DataFrame({"won": won, "src": src}).with_row_index("i")
+    todo = frame.filter(pl.col("won").is_null() & pl.col("src").is_not_null()
+                        & (pl.col("src") != ""))
+    if todo.height == 0:
+        return won, 0
+    todo = todo.with_columns(pl.col("src").str.replace_all(r"\d", "9")
+                             .str.replace_all(r"[A-Za-z]+", "a").alias("shape"))
+    read_rows = []
+    for (shape,), group in todo.group_by("shape"):
+        values = group["src"]
+        best = []
+        for fmt in _DATE_FORMATS:
+            for t in _TIMES:
+                try:
+                    got = values.str.to_datetime(fmt + t, strict=False)
+                except Exception:  # noqa: BLE001 - a format this text cannot take
+                    continue
+                n = got.drop_nulls().len()
+                if n:
+                    best.append((n, got))
+        if not best:
+            continue
+        best.sort(key=lambda b: b[0], reverse=True)
+        n, got = best[0]
+        if any(m == n and not bool((g == got).fill_null(True).all()) for m, g in best[1:]):
+            continue                                  # equally good, different dates
+        read_rows.append(group.select("i").with_columns(got.alias("new")))
+    if not read_rows:
+        return won, 0
+    found = pl.concat(read_rows).filter(pl.col("new").is_not_null())
+    merged = (frame.join(found, on="i", how="left")
+              .select(pl.coalesce(pl.col("won"), pl.col("new").cast(won.dtype)))
+              .to_series().alias(won.name))
+    return merged, found.height
+
+
 def _all_month_names(series, min_ratio=0.9):
     non_null = series.drop_nulls().str.strip_chars()
     n = non_null.len()

@@ -1,5 +1,7 @@
 """Phase 5 - imputation and final types."""
 
+import itertools
+
 import polars as pl
 
 from app.etl.run import Run, _diff_cells, _log
@@ -17,6 +19,15 @@ def _resolve_numeric_strategy(series, strategy, skew_threshold=1.0):
     return "mean" if (sk is not None and abs(sk) < skew_threshold) else "median"
 
 
+def _same_word(series, word):
+    """The column's own spelling of ``word`` when it has one ("UNKNOWN"), so a
+    filled blank does not become a second, differently cased category."""
+    if not word:
+        return word
+    found = series.drop_nulls().filter(series.drop_nulls().str.to_lowercase() == word.lower())
+    return found.mode().sort()[0] if found.len() else word
+
+
 def _fill_value(series, strategy, constant=None):
     if strategy == "constant":
         return constant
@@ -30,8 +41,83 @@ def _fill_value(series, strategy, constant=None):
     return None  # "skip"
 
 
+_PRODUCT_MIN_ROWS = 50      # complete rows needed to trust a = b x c
+_PRODUCT_SHARE = 0.98       # ... and the share of them it must hold for
+_PRODUCT_MAX_COLUMNS = 12   # pairs x targets grows fast; wide tables are skipped
+
+
+def _close(x, y):
+    return (x - y).abs() <= pl.max_horizontal(pl.lit(0.011), y.abs() * 1e-6)
+
+
+def _products(df, columns):
+    """[(a, b, c)] where c = a x b holds on (nearly) every complete row:
+    quantity x unit price = total."""
+    found = []
+    for a, b in itertools.combinations(columns, 2):
+        for c in columns:
+            if c in (a, b):
+                continue
+            rows = df.select(a, b, c).drop_nulls().filter(pl.col(c) != 0).head(20_000)
+            if rows.height < _PRODUCT_MIN_ROWS or any(
+                    rows[x].n_unique() < 2 for x in (a, b)) or rows[c].n_unique() < 3:
+                continue
+            ok = rows.select(_close(pl.col(a) * pl.col(b), pl.col(c)).mean()).item()
+            if ok is not None and ok >= _PRODUCT_SHARE:
+                found.append((a, b, c))
+    return found
+
+
+def recompute_products(run: Run) -> None:
+    """5.0 A missing value that the row's own figures determine is calculated,
+    not guessed: total = quantity x price, quantity = total / price ..."""
+    df = run.df
+    columns = [c for c in _data_columns(df)
+               if df[c].dtype.is_numeric() and df[c].dtype != pl.Boolean
+               and c not in run.id_like and c not in run.ignore_cols]
+    if len(columns) < 3 or len(columns) > _PRODUCT_MAX_COLUMNS:
+        return
+    if not any(df[c].null_count() for c in columns):
+        return
+    for a, b, c in _products(df, columns):
+        before = df.select([_ROW_ID, a, b, c]) if run.change_frames is not None else None
+        filled = {}
+        for target, expr in ((c, pl.col(a) * pl.col(b)),
+                             (a, pl.col(c) / pl.col(b)),
+                             (b, pl.col(c) / pl.col(a))):
+            others = [x for x in (a, b, c) if x != target]
+            divisor = {c: None, a: b, b: a}[target]
+            when = pl.col(target).is_null() & pl.all_horizontal(pl.col(x).is_not_null() for x in others)
+            if divisor:
+                when = when & (pl.col(divisor) != 0)
+            value = expr.round(6)
+            if df[target].dtype.is_integer():          # a count stays whole, or stays blank
+                when = when & ((value - value.round(0)).abs() < 1e-9)
+                value = value.round(0)
+            count = int(df.select(when.sum()).item() or 0)
+            if not count:
+                continue
+            df = df.with_columns(pl.when(when).then(value.cast(df[target].dtype))
+                                 .otherwise(pl.col(target)).alias(target))
+            filled[target] = count
+        if not filled:
+            continue
+        rule = f"{c} = {a} x {b} on every complete row: recomputed {filled}"
+        run.transformations.append(f"Recomputed missing values from {c} = {a} x {b}: {filled}")
+        for column, count in filled.items():
+            _log(run.change_log, step="missing_values", rule=rule, action="fill",
+                 column=column, values=count)
+        run.recomputed = {**getattr(run, "recomputed", {}), **filled}
+        if run.change_frames is not None:
+            run.change_frames.extend(_diff_cells(
+                before, df.select([_ROW_ID, a, b, c]), list(filled), "missing_values",
+                f"recomputed from {c} = {a} x {b}"))
+    run.df = df
+
+
 def fill_missing(run: Run) -> None:
     """5.1 One rule for missing values; overrides need a reason."""
+    recompute_products(run)
     change_frames = run.change_frames
     change_log = run.change_log
     df = run.df
@@ -80,6 +166,12 @@ def fill_missing(run: Run) -> None:
                     f"{'=' + repr(override['value']) if strategy == 'constant' else ''})"
                     f" - {reason or 'no reason recorded'}"
                 )
+            elif df[column].dtype.is_numeric() and not options["impute_numbers"]:
+                _log(change_log, step="missing_values",
+                     rule=f"{column}: left missing - a number is never made up "
+                          "(impute_numbers fills it with the median / mean)",
+                     action="skip", column=column, values=int(null_count))
+                continue
             elif df[column].dtype.is_numeric():
                 strat = _resolve_numeric_strategy(
                     df[column], numeric_rule, options["skew_threshold"]
@@ -90,7 +182,7 @@ def fill_missing(run: Run) -> None:
                     + (f" (auto -> {strat})" if numeric_rule == "auto" else "")
                 )
             elif df[column].dtype == pl.String:
-                value = options["missing_string_fill"]
+                value = _same_word(df[column], options["missing_string_fill"])
                 rule_text = (
                     f"uniform rule: text blank -> {options['missing_string_fill']!r}"
                 )
@@ -181,10 +273,12 @@ def consistent_types(run: Run) -> None:
     if options["integer_downcast"]:
         for column in _data_columns(df):
             series = df[column]
-            if series.dtype != pl.Float64 or series.null_count():
+            if series.dtype != pl.Float64:
                 continue
             non_null = series.drop_nulls()
-            if non_null.len() and (non_null == non_null.round(0)).all():
+            # blanks are allowed: an Int64 column holds them as well
+            if non_null.len() and (non_null == non_null.round(0)).all() and bool(
+                    (non_null.abs() < 2 ** 53).all()):
                 df = df.with_columns(
                     pl.col(column).round(0).cast(pl.Int64).alias(column)
                 )

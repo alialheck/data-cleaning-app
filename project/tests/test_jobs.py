@@ -90,7 +90,8 @@ def test_many_files_become_clean_private_outputs(boss, person):
     d = boss.get(url + first)
     assert d.status_code == 200
     df = pl.read_csv(d.content, infer_schema_length=None)
-    assert df["quantity"].dtype == pl.Int64 and sum(df.null_count().row(0)) == 0
+    assert df["quantity"].dtype == pl.Int64
+    assert df["item"].null_count() == 0                    # text blanks say "Unknown"
     assert boss.get(url + "cleaned_something_else.csv").status_code == 404
     assert boss.get("/jobs").json()["jobs"][0]["job_id"] == job["job_id"]
     other = person("sara")

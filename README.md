@@ -1,9 +1,15 @@
 # Data Cleaning App
 
-Upload messy Excel/CSV data and get back a typed, 100%-clean dataset plus a
-full audit trail. A Polars cleaning pipeline (dataset-agnostic, with optional
+Upload messy Excel/CSV data and get back a typed, clean dataset plus a full
+audit trail. A Polars cleaning pipeline (dataset-agnostic, with optional
 per-dataset presets) runs Pandera schema validation and writes cleaned,
 audit, changelog, changes, and report files for every input.
+
+Nothing is made up. A blank in a text column becomes "Unknown"; a blank
+number, date or id stays blank (and is counted in the report), unless the
+row's own figures determine it (total = quantity x price), in which case it is
+calculated. `"impute_numbers": true` fills numbers with the median / mean and
+`"impute_all": true` fills every blank, for anyone who needs that.
 
 ## Ways to run a clean
 

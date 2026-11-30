@@ -2,7 +2,12 @@
 
 import polars as pl
 
-from app.etl.dates import _numeric_dmy_separator, _parse_datelike, _repair_dm_swaps
+from app.etl.dates import (
+    _numeric_dmy_separator,
+    _parse_datelike,
+    _parse_remaining,
+    _repair_dm_swaps,
+)
 from app.etl.options import MONTH_NAME_TO_NUMBER, TEXT_CASE_FUNCTIONS
 from app.etl.run import Run, _apply_row_rule, _diff_cells, _log, _mask_count, _with_role
 from app.etl.values import (
@@ -291,6 +296,16 @@ def dates(run: Run) -> None:
                                f"re-parsed with the two fields exchanged"),
                          action="cast", column=column, values=swapped_count)
 
+            if options["date_dm_swap_repair"]:
+                more, extra = _parse_remaining(series, result["parsed"])
+                if extra:
+                    result = {**result, "parsed": more, "n_parsed": int(more.drop_nulls().len()),
+                              "other_formats_read": extra}
+                    _log(change_log, step="types",
+                         rule=f"{column}: {extra} value(s) written in another date format "
+                              f"than {result['format']} - read with their own format",
+                         action="cast", column=column, values=extra)
+
             if result["n_parsed"] < options["date_min_parse_ratio"] * n:
                 _log(change_log, step="types",
                      rule=f"{column}: left as text (only {result['n_parsed']}/{n} "
@@ -340,6 +355,7 @@ def dates(run: Run) -> None:
                 "parsed": result["n_parsed"],
                 "unparsed": int(unparsed),
                 "dm_swaps_repaired": int(swapped_count),
+                "other_formats_read": int(result.get("other_formats_read", 0)),
                 "ambiguous": result["ambiguous"],
                 "rival_formats": result["rivals"],
             })

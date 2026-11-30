@@ -253,6 +253,7 @@ def build_report(run: Run) -> None:
         "junk_nulled": junk_nulled,
         "numeric_coerced_to_null": numeric_coerced,
         "impute_all_backfilled": impute_all_filled,
+        "recomputed_from_other_columns": getattr(run, "recomputed", {}),
         "cleaning_changes": by_step,
         "detection_summary": {
             c: int(df.select(pl.col(c).cast(pl.Int64).sum()).item())

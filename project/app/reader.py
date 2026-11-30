@@ -85,14 +85,89 @@ def decode_csv_bytes(raw: bytes) -> bytes:
     return raw  # unreachable: latin-1 accepts every byte
 
 
-def sniff_delimiter(data: bytes) -> str:
-    """The candidate that appears most often in the header line (comma on a
-    tie or when none appear)."""
+def _head_lines(data: bytes, limit: int = 50) -> list[str]:
     head = data[:65536].decode("utf-8", errors="ignore").lstrip("\ufeff")
-    first_line = next((line for line in head.splitlines() if line.strip()), "")
-    counts = {d: first_line.count(d) for d in _CSV_DELIMITERS}
-    best = max(counts, key=counts.get)
-    return best if counts[best] > counts[","] else ","
+    lines = [line for line in head.splitlines() if line.strip()]
+    if len(data) > 65536 and len(lines) > 1:
+        lines = lines[:-1]                       # the last one may be cut in half
+    return lines[:limit]
+
+
+def _fields(line: str, delimiter: str) -> int:
+    try:
+        return len(next(csv.reader([line], delimiter=delimiter)))
+    except (csv.Error, StopIteration):
+        return line.count(delimiter) + 1
+
+
+def sniff_delimiter(data: bytes) -> str:
+    """The delimiter that splits the most lines into the same number of fields.
+
+    Judged on the first lines, not only the first one: a file can start with a
+    title ("|1x3 Cross validator") that has no delimiter at all.  Comma on a tie
+    or when nothing splits.
+    """
+    lines = _head_lines(data)
+    best, best_score = ",", (0, 0)
+    for d in _CSV_DELIMITERS:
+        counts = [_fields(line, d) for line in lines]
+        common = max(set(counts), key=counts.count) if counts else 1
+        score = (counts.count(common) if common > 1 else 0, common)
+        if score > best_score or (score == best_score and d == ","):
+            best, best_score = d, score
+    return best
+
+
+def _preamble(data: bytes, separator: str) -> int:
+    """How many lines before the table are a title or notes: lines with fewer
+    fields than the table's usual width, before the first line that has it."""
+    lines = _head_lines(data)
+    counts = [_fields(line, separator) for line in lines]
+    if len(counts) < 3:
+        return 0
+    width = max(set(counts), key=counts.count)
+    if width < 2 or counts[0] >= width:
+        return 0
+    skip = next((i for i, c in enumerate(counts) if c == width), 0)
+    # only short lines may be skipped, and at most a few of them
+    return skip if skip <= 10 and all(c < width for c in counts[:skip]) else 0
+
+
+def _number(text: str) -> bool:
+    try:
+        float(text.replace(",", ""))
+        return True
+    except ValueError:
+        return False
+
+
+def _header_is_data(header: list[str], df: pl.DataFrame) -> bool:
+    """True when the first line is a record, not column names.
+
+    A real header names its columns: "age" does not occur inside the age column.
+    A first record repeats its columns' contents: a category that appears below
+    it ("State-gov"), or a number heading a column of numbers.  Years heading a
+    table of totals ("2019, 2020") are names, so numbers alone only count when
+    some are not whole years.
+    """
+    if len(header) < 2 or len(header) != df.width or df.height < 5:
+        return False
+    text_hits = number_hits = odd_numbers = 0
+    for cell, column in zip(header, df.columns):
+        cell = cell.strip()
+        if not cell:
+            continue
+        values = df[column].drop_nulls().cast(pl.String).str.strip_chars()
+        if _number(cell):
+            numeric = values.head(2000).str.replace_all(",", "").cast(pl.Float64, strict=False)
+            if numeric.is_not_null().mean() >= 0.8:
+                number_hits += 1
+                if not (cell.isdigit() and 1800 <= int(cell) <= 2200):
+                    odd_numbers += 1
+        elif values.is_in([cell]).any():
+            text_hits += 1
+    hits = text_hits + number_hits
+    return hits >= max(2, (len(header) + 1) // 2) and (text_hits >= 1 or odd_numbers >= 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -125,20 +200,35 @@ def _ragged_rows(data: bytes, separator: str, width: int) -> int:
 def _read_csv(path: Path) -> tuple[pl.DataFrame, list[str]]:
     data = decode_csv_bytes(path.read_bytes())
     separator, warnings = sniff_delimiter(data), []
-    options = dict(separator=separator, infer_schema=False)
-    try:
-        df = pl.read_csv(data, **options)
-    except pl.exceptions.NoDataError:
-        raise UnreadableFile("The file is empty.") from None
-    except pl.exceptions.ComputeError:
+    skip = _preamble(data, separator)
+    if skip:
+        first = _head_lines(data)[0]
+        warnings.append(f"Skipped {skip} line(s) above the table (starting {first[:60]!r}).")
+    options = dict(separator=separator, infer_schema=False, skip_rows=skip)
+
+    def read(**extra):
         try:
-            df = pl.read_csv(data, truncate_ragged_lines=True, **options)
-        except pl.exceptions.PolarsError:
-            raise UnreadableFile("The file is not a valid CSV table.") from None
-        cut = _ragged_rows(data, separator, df.width)
-        if cut:
-            warnings.append(f"{cut} row(s) have more values than there are columns; "
-                            f"the extra values were left out.")
+            return pl.read_csv(data, **options, **extra)
+        except pl.exceptions.NoDataError:
+            raise UnreadableFile("The file is empty.") from None
+        except pl.exceptions.ComputeError:
+            try:
+                df = pl.read_csv(data, truncate_ragged_lines=True, **options, **extra)
+            except pl.exceptions.PolarsError:
+                raise UnreadableFile("The file is not a valid CSV table.") from None
+            cut = _ragged_rows(data, separator, df.width)
+            if cut:
+                warnings.append(f"{cut} row(s) have more values than there are columns; "
+                                f"the extra values were left out.")
+            return df
+
+    df = read()
+    header_line = _head_lines(data)[skip] if len(_head_lines(data)) > skip else ""
+    header = next(csv.reader([header_line], delimiter=separator), [])
+    if _header_is_data(header, df):
+        df = read(has_header=False, new_columns=[f"column_{i + 1}" for i in range(df.width)])
+        warnings.append(f"The file has no header row, so the columns were named "
+                        f"column_1 to column_{df.width}; the first line was kept as data.")
     return df.with_columns(_typed(df[c]) for c in df.columns), warnings
 
 

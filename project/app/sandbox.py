@@ -94,6 +94,11 @@ def _checked(request):
     return {"code": request["code"], "values": values, "seconds": seconds, "memory_mb": memory}
 
 
+# exit codes of a child stopped by its RLIMIT_CPU (SIGKILL at the hard limit,
+# SIGXCPU at the soft one): a busy loop can reach it before the wall clock
+_CPU_KILLED = (-9, -24)
+
+
 def _run_child(request):
     request = _checked(request)
     env = {} if os.name != "nt" else {"SYSTEMROOT": os.environ.get("SYSTEMROOT", "")}
@@ -108,6 +113,8 @@ def _run_child(request):
     try:
         reply = json.loads(proc.stdout.decode("utf-8"))
     except ValueError:
+        if proc.returncode in _CPU_KILLED:          # the CPU-time cap, not a crash
+            raise SandboxError(f"ran longer than {request['seconds']} s of CPU time") from None
         raise SandboxError(
             f"the code ended the process (exit {proc.returncode}): "
             + proc.stderr.decode("utf-8", "replace")[-200:]) from None

@@ -1,5 +1,7 @@
 """Column-role profiling - the heart of the dataset-agnostic engine."""
 
+import re
+
 import polars as pl
 
 from app.etl.dates import _DATELIKE_RE, _all_month_names, _content_is_datelike, _parse_datelike
@@ -69,8 +71,54 @@ def _looks_identifier(series, name, min_rows, unique_ratio):
     return True
 
 
-def _infer_one_role(series, name, options):
-    """Infer a single column's role from its contents (name is a weak hint)."""
+# an id that repeats (a customer on many invoices) is still an id
+_KEY_NAME_RE = re.compile(r"(^|_)(id|code|no|key|ref|sku)($|_)|[a-z]id$", re.I)
+
+
+def _dominant_width(digits: pl.Series):
+    """(width, share) of the most common length among digit strings."""
+    if digits.len() == 0:
+        return 0, 0.0
+    lengths = digits.str.len_chars()
+    width = lengths.mode().sort()[-1]
+    return int(width), float((lengths == width).mean())
+
+
+def _is_code_column(non_null: pl.Series) -> bool:
+    """Product / invoice codes: fixed-width numbers, some with letters attached
+    ("85123A", "C489449").  Read as numbers, every lettered code would be lost.
+
+    A measurement with a unit ("12 kg", "7.5kg") does not qualify: its numbers
+    have decimals and many widths."""
+    values = non_null.str.strip_chars()
+    digits = values.filter(values.str.contains(r"^\d+$"))
+    others = values.filter(~values.str.contains(r"^\d+$"))
+    if digits.len() < 0.5 * values.len() or others.len() == 0:
+        return False
+    width, share = _dominant_width(digits)
+    if width < 4 or share < 0.9:
+        return False
+    lettered = others.str.contains(r"[A-Za-z]") & others.str.contains(r"\d{%d,}" % (width - 1))
+    return float(lettered.mean()) >= 0.5
+
+
+def _is_repeating_key(non_null: pl.Series, name: str) -> bool:
+    """An integer column named like a key whose values all have one width."""
+    if not _KEY_NAME_RE.search(name):
+        return False
+    if non_null.dtype.is_float() and not bool((non_null == non_null.round(0)).all()):
+        return False
+    if bool((non_null < 0).any()):
+        return False
+    width, share = _dominant_width(non_null.cast(pl.Int64).cast(pl.String))
+    return width >= 4 and share >= 0.95
+
+
+def _infer_one_role(series, name, options, distinct_all=None):
+    """Infer a single column's role from its contents (name is a weak hint).
+
+    ``distinct_all``: distinct values in the whole column when ``series`` is a
+    sample - a column is "constant" only if the whole of it is."""
     dtype = series.dtype
     non_null = series.drop_nulls()
     n = non_null.len()
@@ -78,7 +126,7 @@ def _infer_one_role(series, name, options):
     if n == 0:
         return "empty", "all values missing"
     distinct = non_null.n_unique()
-    if distinct <= 1:
+    if distinct <= 1 and (distinct_all is None or distinct_all <= 1):
         return "constant", f"single value {non_null.head(1).to_list()}"
 
     if dtype == pl.Boolean:
@@ -94,6 +142,8 @@ def _infer_one_role(series, name, options):
             if (_ID_NAME_RE.search(name) and n >= options["id_min_rows"]
                     and distinct / n >= options["id_unique_ratio"]):
                 return "identifier", f"id-like name + {distinct / n:.0%} distinct"
+        if n >= options["id_min_rows"] and _is_repeating_key(non_null, name):
+            return "identifier", "key-like name + fixed-width whole numbers"
         thresh = max(options["outlier_min_unique"], int(0.02 * n))
         kind = "discrete" if distinct <= thresh else "continuous"
         return "numeric", f"{dtype} ({kind}, {distinct} distinct)"
@@ -106,6 +156,12 @@ def _infer_one_role(series, name, options):
     if (name_id and unique_ratio >= options["id_unique_ratio"]
             and n >= options["id_min_rows"]):
         return "identifier", f"id-like name + {unique_ratio:.0%} distinct"
+
+    if _is_code_column(non_null):
+        return "identifier", "fixed-width codes, some with letters (85123A, C489449)"
+    if (n >= options["id_min_rows"] and bool(non_null.str.contains(r"^\d{1,18}$").all())
+            and _is_repeating_key(non_null.cast(pl.Int64), name)):
+        return "identifier", "key-like name + fixed-width whole numbers"
 
     junk_upper = _junk_upper(options)
 
@@ -182,9 +238,11 @@ def infer_column_roles(df, options):
     # Roles are STRUCTURAL - a representative sample settles them and keeps
     # profiling ~O(1) on huge inputs.  Full-frame stats (null_frac, distinct)
     # are still computed exactly on the column below.
+    # Rows spread over the whole file, not its top: files are often sorted, and
+    # the first rows of a sorted column are all alike.
     sample_n = int(options.get("profile_sample_rows", 0) or 0)
     sample = (
-        df.head(sample_n) if 0 < sample_n < df.height else df
+        df.gather_every(-(-df.height // sample_n)) if 0 < sample_n < df.height else df
     )
     for column in df.columns:
         if column in (_ROW_ID, _DROP_REASON) or column.startswith("flag_"):
@@ -195,7 +253,8 @@ def infer_column_roles(df, options):
         elif not options.get("role_inference", True):
             role, evidence = "unknown", "role inference disabled"
         else:
-            role, evidence = _infer_one_role(sample[column], column, options)
+            role, evidence = _infer_one_role(sample[column], column, options,
+                                             distinct_all=series.drop_nulls().n_unique())
         out[column] = {
             "role": role,
             "evidence": evidence,

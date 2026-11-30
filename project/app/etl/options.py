@@ -178,18 +178,23 @@ DEFAULT_OPTIONS = {
     # -- missing values (ONE rule for everyone; overrides need a reason) --- #
     "empty_to_null": True,
     "null_tokens": DEFAULT_NULL_TOKENS,
+    # text blanks -> missing_string_fill ("Unknown": says so, invents nothing)
     "fill_missing": True,
+    # numbers are never made up by default: a blank age stays blank (and is
+    # reported), not the median age.  True = fill with fill_numeric_strategy.
+    "impute_numbers": False,
     # "median" | "mean" | "auto" (mean when |skew| < skew_threshold, else median)
     "fill_numeric_strategy": "auto",
     "skew_threshold": 1.0,
     "missing_string_fill": "Unknown",     # the uniform rule for text columns
     "fill_strategy": {},                  # column -> {"strategy","value","reason"}
     "require_fill_reason": False,         # raise if an override omits "reason"
-    # 100%-clean mode: after the normal fill, backfill EVERY remaining null so
-    # the output has no missing values (numeric -> median/mean, date -> median
-    # date, boolean -> mode, text/id -> mode / "Unknown").  A `no_nulls_remain`
-    # self-check then guarantees it.
-    "impute_all": True,
+    # 100%-clean mode (opt-in): after the normal fill, backfill EVERY remaining
+    # null so the output has no missing values (numeric -> median/mean, date ->
+    # median date, boolean -> mode, text/id -> mode / "Unknown").  A
+    # `no_nulls_remain` self-check then guarantees it.  Off by default: it
+    # invents dates, ids and measurements.
+    "impute_all": False,
 
     # -- placeholders / categoricals ------------------------------------------ #
     "placeholder_tokens": DEFAULT_PLACEHOLDER_TOKENS,
